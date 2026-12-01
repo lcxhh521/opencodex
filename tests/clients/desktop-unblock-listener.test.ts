@@ -286,8 +286,9 @@ describe("chatgpt unblock read recovery", () => {
     "https://chatgpt.com/backend-api/messaging/rooms/fixture",
     "https://chatgpt.com/backend-api/messaging/rooms/fixture/messages?limit=20",
     "https://chatgpt.com/backend-api/tbo?limit=25&include_room_preview=false",
+    "https://chatgpt.com/backend-api/celsius/ws/user",
   ]) {
-    test(`a Dot/TBO GET 404 on ${new URL(path).pathname} retries on a fresh connection and recovers`, async () => {
+    test(`a Dot/TBO/Celsius GET 404 on ${new URL(path).pathname} retries on a fresh connection and recovers`, async () => {
       const attempts: RequestInit[] = [];
       const fetchImpl = (async (_: RequestInfo | URL, init?: RequestInit) => {
         attempts.push(init!);
@@ -304,7 +305,7 @@ describe("chatgpt unblock read recovery", () => {
     });
   }
 
-  test("a persistent Dot GET 404 stops after two fresh retries and returns 404 verbatim", async () => {
+  test("a persistent Dot GET 404 stops after four fresh retries and returns 404 verbatim", async () => {
     let sends = 0;
     const fetchImpl = (async () => {
       sends++;
@@ -313,10 +314,68 @@ describe("chatgpt unblock read recovery", () => {
     const res = await relayWithSendUnblock(new Request(messagesUrl), UPSTREAM, fetchImpl);
     expect(res.status).toBe(404);
     expect(await res.json()).toEqual({ detail: "Not Found" });
-    expect(sends).toBe(3);
+    expect(sends).toBe(5);
   });
 
-  test("a 404 on an unrelated GET path or on a Dot POST is never retried", async () => {
+  test("a Dot message POST 404 retries on a fresh connection with the same body and recovers", async () => {
+    const bodies: string[] = [];
+    const inits: RequestInit[] = [];
+    const fetchImpl = (async (_: RequestInfo | URL, init?: RequestInit) => {
+      inits.push(init!);
+      bodies.push(await new Response(init?.body).text());
+      if (bodies.length < 3) return json({ detail: "Not Found" }, { status: 404 });
+      return json({ id: "msg_1" });
+    }) as typeof fetch;
+    const payload = JSON.stringify({ request_id: "req-1", text: "hello" });
+    const res = await relayWithSendUnblock(
+      new Request("https://chatgpt.com/backend-api/messaging/rooms/fixture/messages", { method: "POST", body: payload }),
+      UPSTREAM,
+      fetchImpl,
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ id: "msg_1" });
+    expect(bodies).toEqual([payload, payload, payload]);
+    expect(inits.every(i => i.keepalive === false)).toBe(true);
+  });
+
+  test("an empty-body Dot live SSE POST 404 retries on a fresh connection and streams the 200 SSE", async () => {
+    let sends = 0;
+    const fetchImpl = (async () => {
+      sends++;
+      if (sends === 1) return json({ detail: "Not Found" }, { status: 404 });
+      return new Response("data: {\"subscription_id\":\"sub_1\"}\n\n", {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    }) as unknown as typeof fetch;
+    const res = await relayWithSendUnblock(
+      new Request("https://chatgpt.com/backend-api/messaging/rooms/fixture/live", { method: "POST" }),
+      UPSTREAM,
+      fetchImpl,
+    );
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("data: {\"subscription_id\":\"sub_1\"}\n\n");
+    expect(sends).toBe(2);
+  });
+
+  test("a TBO POST 404 retries on a fresh connection and recovers", async () => {
+    let sends = 0;
+    const fetchImpl = (async () => {
+      sends++;
+      if (sends === 1) return json({ detail: "Not Found" }, { status: 404 });
+      return json({ stopped: true });
+    }) as unknown as typeof fetch;
+    const res = await relayWithSendUnblock(
+      new Request("https://chatgpt.com/backend-api/tbo/dot_1/voice/calls/call_1/stop", { method: "POST", body: "{}" }),
+      UPSTREAM,
+      fetchImpl,
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ stopped: true });
+    expect(sends).toBe(2);
+  });
+
+  test("a 404 on an unrelated GET/POST path or a 502 on Dot POST is never retried", async () => {
     let unrelatedSends = 0;
     const unrelatedFetch = (async () => {
       unrelatedSends++;
@@ -326,14 +385,31 @@ describe("chatgpt unblock read recovery", () => {
     expect(res1.status).toBe(404);
     expect(unrelatedSends).toBe(1);
 
-    let postSends = 0;
-    const postFetch = (async () => {
-      postSends++;
+    let unrelatedPostSends = 0;
+    const unrelatedPostFetch = (async () => {
+      unrelatedPostSends++;
       return json({ detail: "Not Found" }, { status: 404 });
     }) as unknown as typeof fetch;
-    const res2 = await relayWithSendUnblock(new Request(messagesUrl, { method: "POST", body: "{}" }), UPSTREAM, postFetch);
+    const res2 = await relayWithSendUnblock(
+      new Request("https://chatgpt.com/backend-api/conversation/init", { method: "POST", body: "{}" }),
+      UPSTREAM,
+      unrelatedPostFetch,
+    );
     expect(res2.status).toBe(404);
-    expect(postSends).toBe(1);
+    expect(unrelatedPostSends).toBe(1);
+
+    let post502Sends = 0;
+    const post502Fetch = (async () => {
+      post502Sends++;
+      return json({ detail: "Bad Gateway" }, { status: 502 });
+    }) as unknown as typeof fetch;
+    const res3 = await relayWithSendUnblock(
+      new Request("https://chatgpt.com/backend-api/messaging/rooms/fixture/messages", { method: "POST", body: "{}" }),
+      UPSTREAM,
+      post502Fetch,
+    );
+    expect(res3.status).toBe(502);
+    expect(post502Sends).toBe(1);
   });
 
   test("canceling a failed read during backoff prevents another send", async () => {

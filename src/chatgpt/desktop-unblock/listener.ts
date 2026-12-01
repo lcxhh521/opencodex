@@ -36,20 +36,24 @@ const RESPONSE_STRIP_HEADERS = new Set([
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 
 /**
- * Dot messaging and TBO read routes that can intermittently return 404 when a multi-node local
- * proxy assigns a pooled CONNECT tunnel to a restricted exit. Retrying on fresh connections
- * (`keepalive: false`) escapes the poisoned pool entry without ever replaying mutations.
+ * Dot messaging, TBO, and Celsius WS bootstrap routes that can intermittently return 404
+ * when a multi-node local proxy assigns a CONNECT tunnel to a restricted exit. Retrying
+ * explicit HTTP 404s on fresh connections (`keepalive: false`) escapes the bad exit because
+ * an explicit 404 proves the restricted exit rejected the route without processing it;
+ * transport resets and 5xx on mutations are still never replayed, and bodies above
+ * `DOT_BODY_404_BUFFER_MAX_BYTES` stream straight through without buffering.
  */
-const DOT_404_FRESH_RETRY_MAX = 2;
+const DOT_404_FRESH_RETRY_MAX = 4;
+const DOT_BODY_404_BUFFER_MAX_BYTES = 2 * 1024 * 1024;
 
-function dotRead404RetryCategory(pathname: string): string | null {
+function dot404RetryCategory(pathname: string): string | null {
   if (
-    pathname === "/backend-api/messaging/rooms"
-    || pathname.startsWith("/backend-api/messaging/rooms/")
-    || pathname === "/api/messaging/rooms"
-    || pathname.startsWith("/api/messaging/rooms/")
+    pathname === "/backend-api/messaging"
+    || pathname.startsWith("/backend-api/messaging/")
+    || pathname === "/api/messaging"
+    || pathname.startsWith("/api/messaging/")
   ) {
-    return "/messaging/rooms";
+    return "/messaging";
   }
   if (
     pathname === "/backend-api/tbo"
@@ -59,7 +63,48 @@ function dotRead404RetryCategory(pathname: string): string | null {
   ) {
     return "/tbo";
   }
+  if (pathname === "/backend-api/celsius/ws/user" || pathname === "/api/celsius/ws/user") {
+    return "/celsius/ws/user";
+  }
   return null;
+}
+
+type BoundedBytes = { bytes: Uint8Array<ArrayBuffer> } | { overflow: ReadableStream<Uint8Array> };
+
+async function readBoundedBytes(body: ReadableStream<Uint8Array>, cap: number): Promise<BoundedBytes> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    size += value.byteLength;
+    if (size > cap) {
+      return {
+        overflow: new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (const chunk of chunks) controller.enqueue(chunk);
+          },
+          async pull(controller) {
+            const next = await reader.read();
+            if (next.done) controller.close();
+            else controller.enqueue(next.value);
+          },
+          cancel(reason) {
+            return reader.cancel(reason);
+          },
+        }),
+      };
+    }
+  }
+  const whole = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    whole.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { bytes: whole };
 }
 
 /**
@@ -222,13 +267,32 @@ export async function relayWithSendUnblock(
   }
   const target = `${upstreamBase.replace(/\/$/, "")}${url.pathname}${url.search}`;
   const hasBody = req.method !== "GET" && req.method !== "HEAD";
+  const dotRouteCategory = dot404RetryCategory(url.pathname);
+  const contentLengthHeader = req.headers.get("content-length");
+  const declaredReqBytes = contentLengthHeader !== null ? Number(contentLengthHeader) : NaN;
   let upstream: Response;
   try {
+    let requestBody: BodyInit | null | undefined = hasBody ? req.body : undefined;
+    let bodyReplayable = !hasBody || req.body === null;
+    if (
+      hasBody
+      && req.body !== null
+      && dotRouteCategory !== null
+      && (!Number.isFinite(declaredReqBytes) || declaredReqBytes <= DOT_BODY_404_BUFFER_MAX_BYTES)
+    ) {
+      const read = await readBoundedBytes(req.body, DOT_BODY_404_BUFFER_MAX_BYTES);
+      if ("bytes" in read) {
+        requestBody = read.bytes;
+        bodyReplayable = true;
+      } else {
+        requestBody = read.overflow;
+      }
+    }
     const doFetch = (recovery?: UpstreamSendRecovery) => fetchImpl(target, {
       ...applyUpstreamRecoveryInit({
         method: req.method,
         headers: forwardHeadersForUpstream(req.headers),
-        body: hasBody ? req.body : undefined,
+        body: requestBody,
         signal: req.signal,
         redirect: "manual",
       }, recovery),
@@ -245,8 +309,7 @@ export async function relayWithSendUnblock(
       () => fetchWithResetRetry(doFetch, { attempts: 2, replaySafe: true, abortSignal: req.signal, label: "chatgpt-unblock-read" }),
       { delaysMs: [400, 1200], abortSignal: req.signal, label: "chatgpt-unblock-read" },
     );
-    const dotCategory = !hasBody && upstream.status === 404 ? dotRead404RetryCategory(url.pathname) : null;
-    if (dotCategory !== null) {
+    if (upstream.status === 404 && dotRouteCategory !== null && bodyReplayable) {
       let freshAttempts = 0;
       const retryStart = Date.now();
       while (upstream.status === 404 && freshAttempts < DOT_404_FRESH_RETRY_MAX && !req.signal.aborted) {
@@ -256,7 +319,7 @@ export async function relayWithSendUnblock(
       }
       if (freshAttempts > 0) {
         console.warn(
-          `[chatgpt-unblock] dot 404 fresh-tunnel retry (${dotCategory}): 404 -> ${upstream.status} after ${freshAttempts} retry(s) in ${Date.now() - retryStart}ms`,
+          `[chatgpt-unblock] dot 404 fresh-tunnel retry (${req.method} ${dotRouteCategory}): 404 -> ${upstream.status} after ${freshAttempts} retry(s) in ${Date.now() - retryStart}ms`,
         );
       }
     }
