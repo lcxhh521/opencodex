@@ -1,6 +1,7 @@
 import type { Server } from "bun";
 import type { PemKeyPair } from "../../claude/intercept/local-ca";
 import { forwardHeadersForUpstream } from "../../claude/intercept/listener";
+import { applyUpstreamRecoveryInit, cancelResponseBodyBestEffort, fetchWithProxyBlipRetry, fetchWithResetRetry, type UpstreamSendRecovery } from "../../lib/upstream-retry";
 import { rewriteSurfaceFor, stripSendBlocksFromJson, stripSendBlocksFromSseLine } from "./rewrite";
 import type { PreservedSendBlock, RewriteSurface } from "./rewrite";
 import { handleWebSocketUpgrade, isRelayableUpgrade } from "./ws-relay";
@@ -33,6 +34,78 @@ const RESPONSE_STRIP_HEADERS = new Set([
 
 /** Statuses that carry no body; constructing a Response with one throws. */
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
+/**
+ * Dot messaging, TBO, and Celsius WS bootstrap routes that can intermittently return 404
+ * when a multi-node local proxy assigns a CONNECT tunnel to a restricted exit. Retrying
+ * explicit HTTP 404s on fresh connections (`keepalive: false`) escapes the bad exit because
+ * an explicit 404 proves the restricted exit rejected the route without processing it;
+ * transport resets and 5xx on mutations are still never replayed, and bodies above
+ * `DOT_BODY_404_BUFFER_MAX_BYTES` stream straight through without buffering.
+ */
+const DOT_404_FRESH_RETRY_MAX = 4;
+const DOT_BODY_404_BUFFER_MAX_BYTES = 2 * 1024 * 1024;
+
+function dot404RetryCategory(pathname: string): string | null {
+  if (
+    pathname === "/backend-api/messaging"
+    || pathname.startsWith("/backend-api/messaging/")
+    || pathname === "/api/messaging"
+    || pathname.startsWith("/api/messaging/")
+  ) {
+    return "/messaging";
+  }
+  if (
+    pathname === "/backend-api/tbo"
+    || pathname.startsWith("/backend-api/tbo/")
+    || pathname === "/api/tbo"
+    || pathname.startsWith("/api/tbo/")
+  ) {
+    return "/tbo";
+  }
+  if (pathname === "/backend-api/celsius/ws/user" || pathname === "/api/celsius/ws/user") {
+    return "/celsius/ws/user";
+  }
+  return null;
+}
+
+type BoundedBytes = { bytes: Uint8Array<ArrayBuffer> } | { overflow: ReadableStream<Uint8Array> };
+
+async function readBoundedBytes(body: ReadableStream<Uint8Array>, cap: number): Promise<BoundedBytes> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    size += value.byteLength;
+    if (size > cap) {
+      return {
+        overflow: new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (const chunk of chunks) controller.enqueue(chunk);
+          },
+          async pull(controller) {
+            const next = await reader.read();
+            if (next.done) controller.close();
+            else controller.enqueue(next.value);
+          },
+          cancel(reason) {
+            return reader.cancel(reason);
+          },
+        }),
+      };
+    }
+  }
+  const whole = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    whole.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { bytes: whole };
+}
 
 /**
  * Local-only path the listener answers itself, never relayed. The launch watcher and
@@ -76,6 +149,8 @@ export interface ChatgptUnblockListenerOptions {
   /** Test seam: where WebSocket upgrades dial instead of chatgpt.com through the configured proxy. */
   wsUpstream?: DialUpstreamOptions;
   diagnostics?: ChatgptUnblockDiagnostics;
+  /** Lift credit-variant limit gates too (chatgptDesktop.spendCredits), not just plain quota. */
+  liftCredits?: boolean;
 }
 
 function responseHeaders(source: Response): Headers {
@@ -94,13 +169,14 @@ function responseHeaders(source: Response): Headers {
 export function sseRewriteStream(options: {
   surface?: RewriteSurface;
   diagnostics?: ChatgptUnblockDiagnostics;
+  liftCredits?: boolean;
 } = {}): TransformStream<Uint8Array, Uint8Array> {
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   let pending = "";
   const rewriteLine = (line: string): string | null => {
     const preserved: PreservedSendBlock[] = [];
-    const rewritten = stripSendBlocksFromSseLine(line, options.surface, preserved);
+    const rewritten = stripSendBlocksFromSseLine(line, options.surface, preserved, options.liftCredits);
     options.diagnostics?.record(preserved);
     return rewritten;
   };
@@ -183,6 +259,7 @@ export async function relayWithSendUnblock(
   upstreamBase: string,
   fetchImpl: typeof fetch = fetch,
   diagnostics?: ChatgptUnblockDiagnostics,
+  liftCredits = false,
 ): Promise<Response> {
   const url = new URL(req.url);
   if (url.pathname === CHATGPT_UNBLOCK_IDENTITY_PATH) {
@@ -190,17 +267,62 @@ export async function relayWithSendUnblock(
   }
   const target = `${upstreamBase.replace(/\/$/, "")}${url.pathname}${url.search}`;
   const hasBody = req.method !== "GET" && req.method !== "HEAD";
+  const dotRouteCategory = dot404RetryCategory(url.pathname);
+  const contentLengthHeader = req.headers.get("content-length");
+  const declaredReqBytes = contentLengthHeader !== null ? Number(contentLengthHeader) : NaN;
   let upstream: Response;
   try {
-    upstream = await fetchImpl(target, {
-      method: req.method,
-      headers: forwardHeadersForUpstream(req.headers),
-      body: hasBody ? req.body : undefined,
-      signal: req.signal,
-      redirect: "manual",
+    let requestBody: BodyInit | null | undefined = hasBody ? req.body : undefined;
+    let bodyReplayable = !hasBody || req.body === null;
+    if (
+      hasBody
+      && req.body !== null
+      && dotRouteCategory !== null
+      && (!Number.isFinite(declaredReqBytes) || declaredReqBytes <= DOT_BODY_404_BUFFER_MAX_BYTES)
+    ) {
+      const read = await readBoundedBytes(req.body, DOT_BODY_404_BUFFER_MAX_BYTES);
+      if ("bytes" in read) {
+        requestBody = read.bytes;
+        bodyReplayable = true;
+      } else {
+        requestBody = read.overflow;
+      }
+    }
+    const doFetch = (recovery?: UpstreamSendRecovery) => fetchImpl(target, {
+      ...applyUpstreamRecoveryInit({
+        method: req.method,
+        headers: forwardHeadersForUpstream(req.headers),
+        body: requestBody,
+        signal: req.signal,
+        redirect: "manual",
+      }, recovery),
       // @ts-expect-error -- streaming request bodies require half duplex under the fetch spec.
       duplex: "half",
     });
+    // Only GET/HEAD can recover a pre-header reset. A message send may already have run, so
+    // mutating requests opt out of Bun's keep-alive pool up front instead of gambling on a
+    // retired CONNECT tunnel that dies with ECONNRESET.
+    // The blip wrapper spaces its retries out for the seconds-long outage of a consumer VPN
+    // core reconnecting its tunnel; the reset retry inside stays immediate for dead pool
+    // entries, which a fresh dial answers without waiting.
+    upstream = hasBody ? await doFetch("connection-reset") : await fetchWithProxyBlipRetry(
+      () => fetchWithResetRetry(doFetch, { attempts: 2, replaySafe: true, abortSignal: req.signal, label: "chatgpt-unblock-read" }),
+      { delaysMs: [400, 1200], abortSignal: req.signal, label: "chatgpt-unblock-read" },
+    );
+    if (upstream.status === 404 && dotRouteCategory !== null && bodyReplayable) {
+      let freshAttempts = 0;
+      const retryStart = Date.now();
+      while (upstream.status === 404 && freshAttempts < DOT_404_FRESH_RETRY_MAX && !req.signal.aborted) {
+        cancelResponseBodyBestEffort(upstream);
+        freshAttempts += 1;
+        upstream = await doFetch("connection-reset");
+      }
+      if (freshAttempts > 0) {
+        console.warn(
+          `[chatgpt-unblock] dot 404 fresh-tunnel retry (${req.method} ${dotRouteCategory}): 404 -> ${upstream.status} after ${freshAttempts} retry(s) in ${Date.now() - retryStart}ms`,
+        );
+      }
+    }
   } catch (error) {
     return Response.json(
       { error: { message: `chatgpt unblock relay failed: ${error instanceof Error ? error.message : String(error)}` } },
@@ -228,12 +350,12 @@ export async function relayWithSendUnblock(
     if ("overflow" in read) return new Response(read.overflow, init);
     const text = read.text;
     const preserved: PreservedSendBlock[] = [];
-    const rewritten = stripSendBlocksFromJson(text, surface, preserved);
+    const rewritten = stripSendBlocksFromJson(text, surface, preserved, liftCredits);
     diagnostics?.record(preserved);
     return new Response(rewritten ?? text, init);
   }
   if (isEventStreamContentType(contentType) && upstream.body) {
-    return new Response(upstream.body.pipeThrough(sseRewriteStream({ surface, diagnostics })), init);
+    return new Response(upstream.body.pipeThrough(sseRewriteStream({ surface, diagnostics, liftCredits })), init);
   }
   return new Response(upstream.body, init);
 }
@@ -265,7 +387,7 @@ export function startChatgptUnblockListener(options: ChatgptUnblockListenerOptio
     },
     async fetch(req, server) {
       if (isRelayableUpgrade(req)) return handleWebSocketUpgrade(req, server, options.wsUpstream);
-      return relayWithSendUnblock(req, upstreamBase, options.fetchImpl, diagnostics);
+      return relayWithSendUnblock(req, upstreamBase, options.fetchImpl, diagnostics, options.liftCredits);
     },
   });
 }
