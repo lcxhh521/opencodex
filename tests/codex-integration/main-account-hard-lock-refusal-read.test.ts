@@ -12,7 +12,7 @@ import {
   resetMainHardLockRefusalReadForTests,
 } from "../../src/codex/auth-api/main-hard-lock-refusal-read";
 import { advanceCodexCredentialMutationEpoch } from "../../src/codex/credential-mutation-epoch";
-import { nextQuotaDispatchSequence, publishQuotaDispatch } from "../../src/codex/auth-api/pool-quota-probe";
+import { isQuotaDispatchCurrent, nextQuotaDispatchSequence, publishQuotaDispatch } from "../../src/codex/auth-api/pool-quota-probe";
 import { CodexMainAccountHardLockError, cooldownErrorMessage, cooldownErrorResponse, resolveCodexAuthContext } from "../../src/codex/auth-context";
 import { captureMainQuotaWriter, clearMainAccountInfoCache, observeMainQuotaCredential } from "../../src/codex/main-account-cache";
 import { getMainAccountHardLockStatus } from "../../src/codex/main-account-hard-lock";
@@ -400,4 +400,15 @@ test("a writer-free invalidation drops the measurement times with the policy rea
   setAccountQuotaFromParsed(MAIN, { shortPercent: 5 }, undefined, undefined);
   setAccountQuotaFromParsed(MAIN, { resetCredits: 1 }, undefined, captureMainQuotaWriter(accountId));
   expect(getMainPolicyUsageObservedAt()).toBeUndefined();
+});
+
+test("an older quota dispatch cannot move the publication fence backwards", () => {
+  const newer = nextQuotaDispatchSequence();
+  const older = newer - 1;
+  publishQuotaDispatch(newer);
+  expect(isQuotaDispatchCurrent(newer)).toBe(true);
+  expect(isQuotaDispatchCurrent(older)).toBe(false);
+  publishQuotaDispatch(older);
+  expect(isQuotaDispatchCurrent(older)).toBe(false);
+  expect(isQuotaDispatchCurrent(newer)).toBe(true);
 });
