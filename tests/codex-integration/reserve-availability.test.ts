@@ -294,4 +294,66 @@ describe("native user identity claims", () => {
     expect(paths.filter(path => path.endsWith("/remaining_balance"))).toHaveLength(1);
     expect(observed?.credits).toMatchObject({ has_credits: true, balance: "18.25" });
   });
+
+  test("a stalled Team balance lookup still publishes the WHAM body and authorizes Reserve", async () => {
+    const input = owned();
+    const realTimeout = globalThis.setTimeout;
+    const timer = spyOn(globalThis, "setTimeout").mockImplementation(((...args: Parameters<typeof setTimeout>) => {
+      const [callback, ms, ...rest] = args;
+      return realTimeout(callback, ms === 2_000 ? 5 : ms, ...rest);
+    }) as typeof setTimeout);
+    globalThis.fetch = Object.assign(async (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const path = new URL(String(url)).pathname;
+      if (path.endsWith("/remaining_balance")) {
+        await new Promise((_resolve, reject) => {
+          const fail = () => reject(new DOMException("The operation was aborted", "AbortError"));
+          if (init?.signal?.aborted) fail();
+          else init?.signal?.addEventListener("abort", fail, { once: true });
+        });
+        return Response.json({ balance: "1" });
+      }
+      return Response.json({
+        ...grant(), plan_type: "team", account_id: input.token.chatgptAccountId,
+        credits: { has_credits: true, unlimited: false, overage_limit_reached: false, balance: null },
+      });
+    }, { preconnect: originalFetch.preconnect });
+    let observed: WhamUsageResponse | undefined;
+    try {
+      const authorization = await getMainReserveAuthorization({
+        ...input, observeOrdinaryQuota(usage) { observed = usage; },
+      });
+      expect(authorization).toBeDefined();
+      expect(observed?.credits).toMatchObject({ has_credits: true, balance: null });
+      expect(isMainReserveAuthorizationLive(authorization, input.token)).toBe(true);
+    } finally { timer.mockRestore(); }
+  });
+
+  test("revocation during a Team balance lookup publishes nothing", async () => {
+    const input = owned();
+    const started = deferred<void>();
+    globalThis.fetch = Object.assign(async (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const path = new URL(String(url)).pathname;
+      if (path.endsWith("/remaining_balance")) {
+        started.resolve();
+        await new Promise((_resolve, reject) => {
+          const fail = () => reject(new DOMException("The operation was aborted", "AbortError"));
+          if (init?.signal?.aborted) fail();
+          else init?.signal?.addEventListener("abort", fail, { once: true });
+        });
+        return Response.json({ balance: "1" });
+      }
+      return Response.json({
+        ...grant(), plan_type: "team", account_id: input.token.chatgptAccountId,
+        credits: { has_credits: true, unlimited: false, overage_limit_reached: false, balance: null },
+      });
+    }, { preconnect: originalFetch.preconnect });
+    let observed = 0;
+    const pending = getMainReserveAuthorization({
+      ...input, observeOrdinaryQuota() { observed++; },
+    });
+    await started.promise;
+    observeMainReserveRevocation({ rate_limit: { allowed: true } }, input.writer);
+    expect(await pending).toBeUndefined();
+    expect(observed).toBe(0);
+  });
 });

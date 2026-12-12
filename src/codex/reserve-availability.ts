@@ -11,6 +11,9 @@ import { withWorkspaceCreditBalance } from "./workspace-credit-balance";
 
 const USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 const AUTHORIZATION_TTL_MS = 60_000;
+/** Optional billing read. It must end before the shared WHAM deadline, and timing out must not abort that deadline. */
+const WORKSPACE_BALANCE_BUDGET_MS = 2_000;
+const WORKSPACE_BALANCE_DEADLINE_SLACK_MS = 100;
 const credentialSalt = randomBytes(32);
 type Token = { accessToken: string; chatgptAccountId: string };
 export interface MainReserveAuthorization {
@@ -87,6 +90,32 @@ function grantsReserve(data: WhamUsageResponse): boolean {
     && limits.length === 1 && limits[0]?.rate_limit?.allowed === true;
 }
 
+/**
+ * Fill a missing Team balance without letting that optional read consume or abort the WHAM deadline.
+ * A parent abort still cancels it. A short remaining window skips it and keeps the parsed WHAM body.
+ */
+async function fillMissingTeamBalance(
+  data: WhamUsageResponse, token: Token, parent: AbortSignal, deadline: number,
+): Promise<WhamUsageResponse> {
+  const plan = codexPlanValue(data.plan_type) ?? extractChatgptPlanType(undefined, token.accessToken);
+  const usage = plan ? { ...data, plan_type: plan } : data;
+  const remaining = deadline - Date.now();
+  if (parent.aborted || remaining <= WORKSPACE_BALANCE_DEADLINE_SLACK_MS) return usage;
+  const balance = new AbortController();
+  const abortBalance = () => balance.abort();
+  parent.addEventListener("abort", abortBalance, { once: true });
+  const budget = Math.min(WORKSPACE_BALANCE_BUDGET_MS, remaining - WORKSPACE_BALANCE_DEADLINE_SLACK_MS);
+  const timer = setTimeout(abortBalance, budget);
+  try {
+    return await withWorkspaceCreditBalance(usage, {
+      accessToken: token.accessToken, chatgptAccountId: token.chatgptAccountId,
+    }, fetch, balance.signal);
+  } finally {
+    clearTimeout(timer);
+    parent.removeEventListener("abort", abortBalance);
+  }
+}
+
 /** An object copied/spread onto a refreshed credential is not an authorization for that credential. */
 export function isMainReserveAuthorizationLive(
   value: MainReserveAuthorization | undefined, token: Token, now = Date.now(),
@@ -156,10 +185,7 @@ async function readAuthorization(slot: Slot, input: Input & { writer: MainQuotaW
     // Keep malformed additional containers away from legacy ordinary parsers.
     if (data.additional_rate_limits != null && !Array.isArray(data.additional_rate_limits)) return;
     if (!live()) return;
-    const plan = codexPlanValue(data.plan_type) ?? extractChatgptPlanType(undefined, input.token.accessToken);
-    const usage = await withWorkspaceCreditBalance(plan ? { ...data, plan_type: plan } : data, {
-      accessToken: input.token.accessToken, chatgptAccountId: input.token.chatgptAccountId,
-    }, fetch, controller.signal);
+    const usage = await fillMissingTeamBalance(data, input.token, controller.signal, deadline);
     if (!live()) return;
     input.observeOrdinaryQuota(usage, input.writer);
     if (!live() || !grantsReserve(data)) { slot.authorization = undefined; return; }
