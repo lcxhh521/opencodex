@@ -41,14 +41,31 @@ export function detectGrokCliToken(): OAuthCredentials | null {
   }
 }
 
-export function hasComparableGrokIdentity(stored: OAuthCredentials, disk: OAuthCredentials): boolean {
-  return Boolean((stored.accountId && disk.accountId) || (stored.email && disk.email));
-}
-
 export function isSameGrokIdentity(stored: OAuthCredentials, disk: OAuthCredentials): boolean {
   if (stored.accountId && disk.accountId) return stored.accountId === disk.accountId;
   if (stored.email && disk.email) return stored.email.toLowerCase() === disk.email.toLowerCase();
   return false;
+}
+
+function grokIdentityLabel(credential: OAuthCredentials): string | undefined {
+  const accountId = credential.accountId?.trim();
+  if (accountId) return accountId;
+  const email = credential.email?.trim();
+  return email ? email.toLowerCase() : undefined;
+}
+
+/**
+ * A newer CLI file may replace the stored grant only when it proves the same user, or when
+ * neither side names a user and this is the active row. A named account must not absorb a
+ * file that names someone else or names nobody.
+ */
+export function mayAdoptGrokDiskCredential(
+  stored: OAuthCredentials,
+  disk: OAuthCredentials,
+  active: boolean,
+): boolean {
+  if (isSameGrokIdentity(stored, disk)) return true;
+  return active && grokIdentityLabel(stored) === undefined && grokIdentityLabel(disk) === undefined;
 }
 
 export function shouldAdoptGrokGeneration(

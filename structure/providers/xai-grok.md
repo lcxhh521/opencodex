@@ -152,8 +152,10 @@ The shared Responses path follows the [bounded multipart recovery contract](../s
   call items fold pending reasoning into the same turn.
 - **Grok CLI credential ownership:** `source:"local-cli"` xAI credentials re-read
   `~/.grok/auth.json` (read-only) before any refresh and adopt a newer usable generation with
-  zero IdP calls (`shouldAdoptGrokGeneration`, later-expiresAt authority); an IdP refresh
-  detaches the credential to `source:"oauth"`.
+  zero IdP calls (`shouldAdoptGrokGeneration`, later-expiresAt authority) only when the file
+  proves the same user, or neither side names a user and the row is active. A named row does not
+  absorb a file that names someone else or names nobody. An IdP refresh detaches the credential
+  to `source:"oauth"`.
 - **Browser login callback:** Grok's browser login uses the shared `OAuthCallbackFlow` listener
   on a per-provider FIXED loopback port, so every response it sends closes its connection. A
   retired flow that kept a pooled socket would capture the NEXT login's callback and reject it
