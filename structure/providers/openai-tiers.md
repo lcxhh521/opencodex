@@ -273,7 +273,7 @@ echoes must match. The max60s grant and single-flight are bound privately to the
 identity generation and a WeakMap-backed proof; refresh, revocation or identity replacement cannot
 reuse a spread/copied proof. Passive usage only revokes. Ordinary quota publication uses an injected
 callback to the existing validated parser/store; no runtime import of the quota/config facade is
-introduced into this leaf. Quota types live in `quota-types` to avoid a cache/facade type cycle.
+introduced into this leaf. Before that callback, a Team body reporting credits without an amount is filled from the workspace balance with the same owned token and deadline, using the body plan or the token plan. A failed fill leaves the WHAM body and does not read the login file. Quota types live in `quota-types` to avoid a cache/facade type cycle.
 Final materializers require proof based on the exact model plus transport-scoped live config,
 including custom-named canonical-forward routes that synthesize a main context. The injected
 transport guard rechecks actual headers after pacing, at every HTTP attempt and WebSocket create;

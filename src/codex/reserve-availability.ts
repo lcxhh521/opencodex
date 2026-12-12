@@ -6,6 +6,8 @@ import {
 import { NATIVE_RESERVE_MODEL } from "./catalog/native-models";
 import { WHAM_REQUEST_TIMEOUT_MS } from "./quota-recovery-timing";
 import type { WhamUsageResponse } from "./quota-types";
+import { codexPlanValue, extractChatgptPlanType } from "./plan";
+import { withWorkspaceCreditBalance } from "./workspace-credit-balance";
 
 const USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 const AUTHORIZATION_TTL_MS = 60_000;
@@ -153,7 +155,13 @@ async function readAuthorization(slot: Slot, input: Input & { writer: MainQuotaW
     if (!identityMatches(data, input.token)) return;
     // Keep malformed additional containers away from legacy ordinary parsers.
     if (data.additional_rate_limits != null && !Array.isArray(data.additional_rate_limits)) return;
-    input.observeOrdinaryQuota(data, input.writer);
+    if (!live()) return;
+    const plan = codexPlanValue(data.plan_type) ?? extractChatgptPlanType(undefined, input.token.accessToken);
+    const usage = await withWorkspaceCreditBalance(plan ? { ...data, plan_type: plan } : data, {
+      accessToken: input.token.accessToken, chatgptAccountId: input.token.chatgptAccountId,
+    }, fetch, controller.signal);
+    if (!live()) return;
+    input.observeOrdinaryQuota(usage, input.writer);
     if (!live() || !grantsReserve(data)) { slot.authorization = undefined; return; }
     const observedAt = Date.now();
     const authorization = Object.freeze({

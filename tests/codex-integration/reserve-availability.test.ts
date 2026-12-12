@@ -267,4 +267,31 @@ describe("native user identity claims", () => {
     expect(nativeUserIdClaims(`fixture.${Buffer.from(JSON.stringify({ sub: "user-a" })).toString("base64url")}.sig`))
       .toEqual({ userId: undefined, conflict: false });
   });
+
+  test("a Team reserve read fills a missing workspace balance before ordinary quota is published", async () => {
+    const input = owned();
+    const paths: string[] = [];
+    globalThis.fetch = Object.assign(async (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const path = new URL(String(url)).pathname;
+      paths.push(path);
+      if (path.endsWith("/remaining_balance")) {
+        expect(new Headers(init?.headers).get("authorization")).toBe("Bearer " + input.token.accessToken);
+        expect(new Headers(init?.headers).get("chatgpt-account-id")).toBe(input.token.chatgptAccountId);
+        expect(init?.redirect).toBe("error");
+        return Response.json({ balance: "18.25" });
+      }
+      return Response.json({
+        ...grant(), plan_type: "team", account_id: input.token.chatgptAccountId,
+        credits: { has_credits: true, unlimited: false, overage_limit_reached: false, balance: null },
+      });
+    }, { preconnect: originalFetch.preconnect });
+    let observed: WhamUsageResponse | undefined;
+    const authorization = await getMainReserveAuthorization({
+      ...input, observeOrdinaryQuota(usage) { observed = usage; },
+    });
+    expect(authorization).toBeDefined();
+    expect(paths.filter(path => path.endsWith("/wham/usage"))).toHaveLength(1);
+    expect(paths.filter(path => path.endsWith("/remaining_balance"))).toHaveLength(1);
+    expect(observed?.credits).toMatchObject({ has_credits: true, balance: "18.25" });
+  });
 });
