@@ -484,15 +484,26 @@ describe("sidecar on429 wiring", () => {
     const refusalStart = coreSource.indexOf("// Generic OAuth account failover (#2568)");
     const kiroArm = coreSource.indexOf('if (route.providerName === "kiro")', refusalStart);
     const armStart = coreSource.indexOf("} else {", kiroArm);
-    const armEnd = coreSource.indexOf('rebuildAndRefetch("oauth-account-429"', armStart);
+    const armEnd = coreSource.indexOf("// Antigravity verify-account quarantine", armStart);
     const arm = coreSource.slice(armStart, armEnd);
+    const preserved = arm.indexOf("const failedResponse = upstreamResponse");
     const applied = arm.indexOf("applyFailoverSnapshot(snapshot)");
+    const counted = arm.indexOf("transportState.genericFailovers += 1", applied);
     const rebound = arm.indexOf("bindRouteReasoningReplayScope({", applied);
+    const replayed = arm.indexOf('rebuildAndRefetch("oauth-account-429"', rebound);
+    const cancelled = arm.indexOf("failedResponse.body?.cancel", replayed);
 
     expect(armStart).toBeGreaterThan(kiroArm);
     expect(armEnd).toBeGreaterThan(armStart);
+    expect(preserved).toBeGreaterThan(-1);
     expect(applied).toBeGreaterThan(-1);
+    expect(applied).toBeGreaterThan(preserved);
+    expect(counted).toBeGreaterThan(applied);
     expect(rebound).toBeGreaterThan(applied);
+    expect(replayed).toBeGreaterThan(rebound);
+    expect(arm.slice(replayed, replayed + 240)).toContain("failedResponse");
+    expect(cancelled).toBeGreaterThan(replayed);
+    expect(arm.indexOf("body?.cancel")).toBeGreaterThan(replayed);
     expect(arm.slice(rebound)).toContain(
       "oauthCredentialSnapshot: transportState.replayOAuthCredentialSnapshot",
     );
