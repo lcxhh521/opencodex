@@ -12,6 +12,7 @@ import {
   type CodexModelEntitlementCredentialSnapshot,
 } from "../../src/codex/model-entitlements";
 import { applyNativeAccessPrograms } from "../../src/codex/catalog/access-programs";
+import { setDiscoveredNativeOpenAiModels } from "../../src/codex/catalog/native-models";
 import { deriveEntry } from "../../src/codex/catalog/sync";
 import type { RawEntry } from "../../src/codex/catalog/parsing";
 
@@ -38,6 +39,9 @@ beforeEach(() => {
   writeFileSync(join(home.path, "auth.json"), JSON.stringify({ tokens: { access_token: main.accessToken, account_id: main.chatgptAccountId } }));
 });
 afterEach(() => home.restore());
+
+const DISCOVERED_ASTRA = "gpt-6.4-astra";
+const DISCOVERED_PROGRAMS = { cyber: ["standard"], daybreak_availability: "unavailable_for_model" };
 
 describe("Codex roster access program metadata", () => {
   test("a routed row never inherits native access programs from its template", () => {
@@ -167,5 +171,40 @@ describe("Codex roster access program metadata", () => {
     const comboAlias = { slug: "gpt-5.6-sol", owned_by: "combo", available_access_programs: { cyber: ["daybreak_blue"] } };
     applyNativeAccessPrograms([comboAlias], snapshot, new Map());
     expect(comboAlias).not.toHaveProperty("available_access_programs");
+  });
+
+  test("keeps a discovered native grant when the installed-client roster omits the model", async () => {
+    setDiscoveredNativeOpenAiModels([{
+      slug: DISCOVERED_ASTRA,
+      display_name: "GPT-6.3-Astra",
+      available_access_programs: DISCOVERED_PROGRAMS,
+    }]);
+    try {
+      const snapshot = await resolveCodexModelEntitlements({ codexAccounts: [] }, {
+        credentials: [credential(MAIN_CODEX_ACCOUNT_ID)],
+        fetcher: (async () => Response.json({ models: [
+          { slug: SOL, supported_in_api: true, visibility: "list", available_access_programs: { cyber: ["standard"] } },
+        ] })) as typeof fetch,
+        now: 1_000,
+        clientVersion: TEST_CLIENT_VERSION,
+      });
+      const row: RawEntry = { slug: DISCOVERED_ASTRA };
+      applyNativeAccessPrograms([row], snapshot, new Map());
+      expect(row.available_access_programs).toEqual(DISCOVERED_PROGRAMS);
+      resetCodexModelEntitlementCacheForTests();
+      const explicit: RawEntry = { slug: DISCOVERED_ASTRA };
+      const denying = await resolveCodexModelEntitlements({ codexAccounts: [] }, {
+        credentials: [credential(MAIN_CODEX_ACCOUNT_ID)],
+        fetcher: (async () => Response.json({ models: [
+          { slug: DISCOVERED_ASTRA, supported_in_api: true, visibility: "list", available_access_programs: null },
+        ] })) as typeof fetch,
+        now: 2_000,
+        clientVersion: TEST_CLIENT_VERSION,
+      });
+      applyNativeAccessPrograms([explicit], denying, new Map());
+      expect(explicit.available_access_programs).toBeNull();
+    } finally {
+      setDiscoveredNativeOpenAiModels([]);
+    }
   });
 });
