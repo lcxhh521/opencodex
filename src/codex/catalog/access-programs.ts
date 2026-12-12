@@ -57,7 +57,10 @@ function nativeRosterTarget(
 function discoveredAccessPrograms(slug: string): RawEntry["available_access_programs"] | undefined {
   const programs = discoveredNativeOpenAiRow(slug)?.available_access_programs;
   if (!programs || typeof programs !== "object" || Array.isArray(programs)) return undefined;
-  return programs;
+  const record = programs as Record<string, unknown>;
+  if (!Array.isArray(record.cyber) || record.cyber.some(item => typeof item !== "string")) return undefined;
+  return Object.fromEntries(Object.entries(record).filter(([, value]) =>
+    Array.isArray(value) && value.every(item => typeof item === "string"))) as Record<string, string[]>;
 }
 
 /**
@@ -127,14 +130,14 @@ export function applyNativeAccessPrograms(
     // An old on-disk catalog can contain metadata from a previous credential. Until this
     // account has a confirmed roster, that value is no longer evidence of a grant.
     if (!confirmedAccount) {
-      if (!keepDiscoveredAccessPrograms(entry, slug)) delete entry.available_access_programs;
+      if (!(bareSlug && keepDiscoveredAccessPrograms(entry, bareSlug))) delete entry.available_access_programs;
       continue;
     }
     const accountPrograms = snapshot.accessProgramsByAccount?.get(confirmedAccount);
     if (accountPrograms?.has(slug)) {
       entry.available_access_programs = accountPrograms.get(slug) ?? null;
     } else {
-      if (!keepDiscoveredAccessPrograms(entry, slug)) delete entry.available_access_programs;
+      if (!(bareSlug && keepDiscoveredAccessPrograms(entry, bareSlug))) delete entry.available_access_programs;
     }
   }
 }

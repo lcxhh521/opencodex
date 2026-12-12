@@ -13,6 +13,7 @@ import {
 } from "../../src/codex/model-entitlements";
 import { applyNativeAccessPrograms } from "../../src/codex/catalog/access-programs";
 import { setDiscoveredNativeOpenAiModels } from "../../src/codex/catalog/native-models";
+import { CODEX_ACCOUNT_BOUND_CATALOG_KIND } from "../../src/codex/catalog/account-models";
 import { deriveEntry } from "../../src/codex/catalog/sync";
 import type { RawEntry } from "../../src/codex/catalog/parsing";
 
@@ -190,7 +191,21 @@ describe("Codex roster access program metadata", () => {
       });
       const row: RawEntry = { slug: DISCOVERED_ASTRA };
       applyNativeAccessPrograms([row], snapshot, new Map());
-      expect(row.available_access_programs).toEqual(DISCOVERED_PROGRAMS);
+      expect(row.available_access_programs).toEqual({ cyber: ["standard"] });
+      const qualified: RawEntry = {
+        slug: "secondary/" + DISCOVERED_ASTRA,
+        opencodex_catalog_kind: CODEX_ACCOUNT_BOUND_CATALOG_KIND,
+        available_access_programs: { cyber: ["stale"] },
+      };
+      applyNativeAccessPrograms([qualified], snapshot, new Map());
+      expect(qualified).not.toHaveProperty("available_access_programs");
+      setDiscoveredNativeOpenAiModels([{
+        slug: DISCOVERED_ASTRA, display_name: "GPT-6.3-Astra",
+        available_access_programs: { cyber: "standard", note: ["ok"] },
+      }]);
+      const malformed: RawEntry = { slug: DISCOVERED_ASTRA };
+      applyNativeAccessPrograms([malformed], snapshot, new Map());
+      expect(malformed).not.toHaveProperty("available_access_programs");
       resetCodexModelEntitlementCacheForTests();
       const explicit: RawEntry = { slug: DISCOVERED_ASTRA };
       const denying = await resolveCodexModelEntitlements({ codexAccounts: [] }, {

@@ -161,7 +161,7 @@ Both disk writers and Codex-shaped HTTP discovery use the exact account's built-
 The roster's per-model `available_access_programs` is projected separately: bare native rows use only confirmed main-account
 metadata, and selector-qualified rows use only their mapped account. An object requires a valid `cyber` string array; malformed values under other program keys are omitted without losing that grant. Explicit `null` stays null; omission stays omitted.
 Failed discovery or credential replacement removes stale access-program metadata. It changes presentation, not routing grants.
-When the installed-client roster does not list a discovered native, the bare row keeps the access programs from that discovery row. An explicit roster value, including null, still wins.
+When the installed-client roster does not list a discovered native, the bare row keeps that discovery row's access programs after the same normalization: `cyber` must be a string array, and any other malformed program value is omitted. An explicit roster value, including null, still wins. Account-qualified rows do not use this fallback.
 The roster's `availability_nux.message` is trimmed, capped at 2,000 UTF-16 units without leaving a lone surrogate, and projected only onto bare native rows from a confirmed main-account roster that lists the slug. Missing or unconfirmed main metadata writes `null` to clear stale prompts; account-qualified, combo, and native alias rows carry no availability prompt. Pool-account prompts never reach the bare row.
 
 `client_version` arrives on the inbound request and is part of that cache identity, so
