@@ -4,7 +4,9 @@ import { reconcileMainCodexAccountRuntimeState } from "../account-lifecycle";
 import { isCodexAccountPaused } from "../account-pause";
 import { isAccountNeedsReauth } from "../account-runtime-state";
 import { getMainAccountHardLockStatus } from "../main-account-hard-lock";
-import { getValidMainAccountToken, mainAccountTokenIsCurrent, mainAccountTokenQuotaWriter } from "../main-account";
+import { getValidMainAccountToken, mainAccountTokenIsCurrent, mainAccountTokenQuotaWriter, observedMainAccountPlan } from "../main-account";
+import { extractChatgptPlanType } from "../plan";
+import { nonEmptyPlan } from "./runtime-config";
 import {
   captureMainAccountIdentityGeneration, captureMainQuotaDispatch, getMainQuotaCredentialGeneration, getObservedMainQuotaIdentityKey,
   isMainAccountIdentityGenerationLive, isMainQuotaDispatchLive, matchesMainQuotaCredential, observeMainQuotaCredential,
@@ -212,7 +214,12 @@ async function readCallerMainUsage(
       && matchesMainQuotaCredential(caller.bearer, caller.accountId)
       && writerGeneration === captureConfigGeneration() && isQuotaDispatchCurrent(sequence);
     if (!stillCurrent()) return false;
-    const usage = await withWorkspaceCreditBalance(data, {
+    // An omitted plan must not skip the Team lookup, and this path cannot open the login file
+    // to discover one. An explicit plan in the response stays as reported.
+    const plan = nonEmptyPlan(data.plan_type)
+      ?? nonEmptyPlan(extractChatgptPlanType(undefined, caller.bearer))
+      ?? nonEmptyPlan(observedMainAccountPlan());
+    const usage = await withWorkspaceCreditBalance(plan ? { ...data, plan_type: plan } : data, {
       accessToken: caller.bearer, chatgptAccountId: caller.accountId,
     }, codexAccountFetch(null), signal);
     if (!stillCurrent()) return false;
