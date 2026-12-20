@@ -53,6 +53,8 @@ import { fetchNeuralwattQuota } from './vendor-probes-neuralwatt';
 export { fetchNeuralwattQuota };
 import { parseAbliterationCredits, fetchAbliterationQuota, isCanonicalAbliterationBaseUrl } from './vendor-probes-abliteration';
 export { parseAbliterationCredits, fetchAbliterationQuota, isCanonicalAbliterationBaseUrl };
+import { parseBf16AccountMe, fetchBf16Quota } from './vendor-probes-bf16';
+export { parseBf16AccountMe, fetchBf16Quota };
 export async function quotaFetch(providerName: string, config: OcxProviderConfig, url: string, init: RequestInit): Promise<Response> {
   const egress = resolveProviderEgress({ providerName, provider: config, url });
   return configuredOutboundFetch(url, { ...init, ...providerEgressFetchInit(egress) });
@@ -80,7 +82,7 @@ export const SYNTHETIC_BASE_URL = "https://api.synthetic.new/v2";
 export const DEEPINFRA_BASE_URL = "https://api.deepinfra.com";
 export const NEURALWATT_BASE_URL = "https://api.neuralwatt.com/v1";
 const BF16_BASE_URL = "https://api.bf16.ai";
-const BF16_ME_URL = `${BF16_BASE_URL}/v1/me`;
+export const BF16_ME_URL = `${BF16_BASE_URL}/v1/me`;
 
 function isCanonicalA6apiBaseUrl(baseUrl: string): boolean {
   const normalized = normalizedBaseUrl(baseUrl);
@@ -233,7 +235,7 @@ export function isCanonicalNeuralwattBaseUrl(baseUrl: string): boolean {
   return normalizedBaseUrl(baseUrl) === NEURALWATT_BASE_URL;
 }
 
-function isCanonicalBf16BaseUrl(baseUrl: string): boolean {
+export function isCanonicalBf16BaseUrl(baseUrl: string): boolean {
   const normalized = normalizedBaseUrl(baseUrl);
   return normalized === BF16_BASE_URL || normalized === `${BF16_BASE_URL}/v1`;
 }
@@ -562,61 +564,6 @@ async function fetchClineQuota(provider: string, config: OcxProviderConfig): Pro
     }
   }
   return windows > 0 ? keyReport(provider, "cline:plan-usage-limits", quota, config, apiKey, quota) : null;
-}
-
-/**
- * Parse bf16.ai `GET /v1/me` body: `{ balance: { available_usd }, concurrency?: { in_use, limit } }`.
- * Returns display-only custom windows for the USD balance and optional live concurrency usage.
- * A malformed reply returns null so the caller preserves the last-good row.
- */
-export function parseBf16AccountMe(
-  body: Record<string, unknown> | null,
-): Array<{ label: string; percent: number }> | null {
-  const balance = asRecord(body?.balance);
-  const availableUsd = toFiniteNumber(balance?.available_usd);
-  if (availableUsd === undefined || availableUsd < 0) return null;
-  const windows: Array<{ label: string; percent: number }> = [
-    { label: `USD balance ($${availableUsd.toFixed(2)})`, percent: 0 },
-  ];
-  const concurrency = asRecord(body?.concurrency);
-  const inUse = toFiniteNumber(concurrency?.in_use);
-  const limit = toFiniteNumber(concurrency?.limit);
-  if (inUse !== undefined && Number.isSafeInteger(inUse) && inUse >= 0
-    && limit !== undefined && Number.isSafeInteger(limit) && limit > 0) {
-    const percent = normalizePercent((inUse / limit) * 100);
-    if (percent !== undefined) {
-      windows.push({ label: `Concurrency (${inUse}/${limit})`, percent });
-    }
-  }
-  return windows;
-}
-
-/**
- * bf16.ai `GET /v1/me` — prepaid USD balance and active concurrency window for the configured key.
- * Non-retryable 4xx (except 408/429) clears the last-good row; transient failures keep it.
- */
-async function fetchBf16Quota(provider: string, config: OcxProviderConfig): Promise<ProviderQuotaProbeResult> {
-  // Never send a configured API key to a lookalike host or through a redirect.
-  if (!isCanonicalBf16BaseUrl(config.baseUrl)) return null;
-  const apiKey = resolveProviderApiKey(config.apiKey)?.trim();
-  if (!apiKey) return null;
-  const response = await quotaFetch(provider, config, BF16_ME_URL, {
-    headers: { Accept: "application/json", Authorization: `Bearer ${apiKey}` },
-    redirect: "error",
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-  if (!response.ok) {
-    return response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429
-      ? TERMINAL_QUOTA_FAILURE
-      : null;
-  }
-  const raw = await readQuotaJson(response);
-  if (raw === QUOTA_JSON_READ_FAILURE) return null;
-  const windows = parseBf16AccountMe(asRecord(raw));
-  if (!windows) return null;
-  // Bind the reading to its key without supplying an inference quota.
-  const quota = markDisplayOnlyQuota({ customWindows: windows, updatedAt: Date.now() });
-  return keyReport(provider, "bf16:account-me", quota, config, apiKey, undefined, { bindCredential: true });
 }
 
 function quotaResetAt(row: Record<string, unknown>): number | undefined {
