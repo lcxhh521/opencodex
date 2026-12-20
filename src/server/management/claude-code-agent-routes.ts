@@ -183,8 +183,7 @@ export async function handleClaudeCodeAgentRoutes(ctx: ManagementContext): Promi
     });
   }
   {
-    const claudeCodePut = await handleClaudeCodePutRoute(ctx);
-    if (claudeCodePut) return claudeCodePut;
+    if (url.pathname === "/api/claude-code" && req.method === "PUT") return handleClaudeCodePutRoute(ctx);
   }
   return null;
 }

@@ -95,8 +95,7 @@ export async function handleSidecarSettingsRoutes(ctx: ManagementContext): Promi
   }
 
   {
-    const sidecarPut = await handleSidecarSettingsPutRoute(ctx);
-    if (sidecarPut) return sidecarPut;
+    if (url.pathname === "/api/sidecar-settings" && req.method === "PUT") return handleSidecarSettingsPutRoute(ctx);
   }
 
   return null;

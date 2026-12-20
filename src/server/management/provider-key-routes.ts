@@ -246,8 +246,7 @@ export async function handleProviderKeyRoutes(ctx: ManagementContext): Promise<R
   }
 
   {
-    const apiKeys = await handleApiKeyRoutes(ctx);
-    if (apiKeys) return apiKeys;
+    if (url.pathname === "/api/keys" || url.pathname.startsWith("/api/keys/")) return handleApiKeyRoutes(ctx);
   }
 
   return null;

@@ -372,8 +372,7 @@ async function handleNativeIntegrationRoutesUnlocked(ctx: NativeDecisionContext)
   }
 
   {
-    const claudeToggle = await handleNativeClaudeToggleRoute(ctx);
-    if (claudeToggle) return claudeToggle;
+    if (url.pathname === "/api/native-integrations/claude" && req.method === "PUT") return handleNativeClaudeToggleRoute(ctx);
   }
 
   if (url.pathname === "/api/native-integrations/grok" && req.method === "PUT") {

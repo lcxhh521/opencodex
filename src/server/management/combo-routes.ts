@@ -292,8 +292,7 @@ export async function handleComboRoutes(ctx: ManagementContext): Promise<Respons
   }
 
   {
-    const saved = await handleComboPutRoute(ctx);
-    if (saved) return saved;
+    if (url.pathname === "/api/combos" && req.method === "PUT") return handleComboPutRoute(ctx);
   }
 
   if (url.pathname === "/api/combos" && req.method === "DELETE") {

@@ -302,14 +302,11 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
     }
   }
 
-  {
-    const usage = await handleUsageSummaryRoute(ctx);
-    if (usage) return usage;
+  if (url.pathname === "/api/usage" && req.method === "GET") {
+    return handleUsageSummaryRoute(ctx);
   }
-
-  {
-    const storage = await handleStorageRoutes(ctx);
-    if (storage) return storage;
+  if (url.pathname.startsWith("/api/storage/")) {
+    return handleStorageRoutes(ctx);
   }
 
 

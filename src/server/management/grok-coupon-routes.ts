@@ -104,8 +104,7 @@ export async function handleGrokCouponRoutes(ctx: ManagementContext): Promise<Re
   }
 
   {
-    const consume = await handleGrokCouponConsumeRoute(ctx);
-    if (consume) return consume;
+    if (pathname === "/api/grok/reset-coupons/consume") return handleGrokCouponConsumeRoute(ctx);
   }
 
 

@@ -402,9 +402,8 @@ export async function handleCodexPromptRoutes(ctx: ManagementContext): Promise<R
     return settle(ctx, selectBaseVariant(selection, revision, paths(ctx)));
   }
 
-  {
-    const baseImport = await handleCodexPromptBaseImportRoute(ctx);
-    if (baseImport) return baseImport;
+  if (url.pathname === "/api/codex-prompt/base/import" && req.method === "POST") {
+    return handleCodexPromptBaseImportRoute(ctx);
   }
 
   if (url.pathname === "/api/codex-prompt/base" && req.method === "PUT") {
@@ -485,9 +484,8 @@ export async function handleCodexPromptRoutes(ctx: ManagementContext): Promise<R
     return settle(ctx, adoptDeveloperInstructions(revision, paths(ctx)));
   }
 
-  {
-    const repair = await handleCodexPromptRepairRoute(ctx);
-    if (repair) return repair;
+  if (url.pathname === "/api/codex-prompt/repair" && req.method === "POST") {
+    return handleCodexPromptRepairRoute(ctx);
   }
 
   return null;
