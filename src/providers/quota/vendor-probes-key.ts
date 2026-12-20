@@ -25,8 +25,13 @@ import {
   COMMAND_CODE_WHOAMI_URL,
   commandCodeClientHeaders,
 } from "../command-code-client";
-import { KIMI_CODE_BASE_URL, normalizedBaseUrl } from "./canonical-code-base-url";
-export { isCanonicalCommandCodeBaseUrl, isCanonicalKimiCodeBaseUrl, normalizedBaseUrl } from "./canonical-code-base-url";
+import {
+  isCanonicalCommandCodeBaseUrl,
+  isCanonicalKimiCodeBaseUrl,
+  KIMI_CODE_BASE_URL,
+  normalizedBaseUrl,
+} from "./canonical-code-base-url";
+export { isCanonicalCommandCodeBaseUrl, isCanonicalKimiCodeBaseUrl, normalizedBaseUrl };
 import { probeVolcenginePlanQuota } from "./volcengine";
 
 // A quota probe must use the provider's inference route so it neither reports a false healthy path nor leaks a key through another exit.
