@@ -253,19 +253,16 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
   }
 
 
-  {
-    const created = await handleProviderCreateRoute(ctx);
-    if (created) return created;
+  if (url.pathname === "/api/providers" && req.method === "POST") {
+    return handleProviderCreateRoute(ctx);
   }
 
-  {
-    const patched = await handleProviderPatchRoute(ctx);
-    if (patched) return patched;
+  if (url.pathname === "/api/providers" && req.method === "PATCH") {
+    return handleProviderPatchRoute(ctx);
   }
 
-  {
-    const replaced = await handleProviderReplaceRoute(ctx);
-    if (replaced) return replaced;
+  if (url.pathname === "/api/providers" && req.method === "PUT") {
+    return handleProviderReplaceRoute(ctx);
   }
   if (url.pathname === "/api/providers/openrouter-endpoints" && req.method === "GET") {
     return (await import("./openrouter-endpoints-route")).handleOpenRouterEndpointsRoute(ctx);
@@ -277,9 +274,8 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
   // report only real upstream evidence. The catalog aggregate (fetchAllModels) deliberately
   // hides fetch failures behind stale/static fallbacks, so a catalog-presence check would
   // let a static-catalog provider with a fake key "pass" — this endpoint never uses it.
-  {
-    const tested = await handleProviderTestRoute(ctx);
-    if (tested) return tested;
+  if (url.pathname === "/api/providers/test" && req.method === "POST") {
+    return handleProviderTestRoute(ctx);
   }
 
   if (url.pathname === "/api/providers" && req.method === "DELETE") {
@@ -330,9 +326,8 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     });
   }
 
-  {
-    const caps = await handleProviderContextCapRoutes(ctx);
-    if (caps) return caps;
+  if (url.pathname === "/api/provider-context-caps" && (req.method === "GET" || req.method === "PUT")) {
+    return handleProviderContextCapRoutes(ctx);
   }
 
 
