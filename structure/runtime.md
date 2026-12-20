@@ -155,7 +155,7 @@ account is a retryable 429; neither is reported as an invalid API key. Images, L
 reuse that model-availability mapping while retaining their existing credential handling. Account
 selection, credential materialization, logging, and transport stay in their existing handlers;
 `management-api.ts` owns `/api/*`;
-`lifecycle.ts`, `request-log.ts`, `relay.ts` (incl. the shared `createSseInspector` SSE inspection
+`lifecycle.ts`, `request-log.ts`, `relay.ts` and `relay-inspector.ts` (`createSseInspector` SSE inspection
 factory), `relay-eager.ts` (#314 gated eager bounded passthrough relay), `memory-watchdog.ts`
 (RSS sampler plus conservative idle GC: when `background-lifecycle.ts` wires `getActiveTurnCount`, invokes `Bun.gc(true)` at most once every 60 seconds while zero turns are active and free JSC heap reserve `heapCapacity - heapSize` is at least 32 MiB, tracking `gcRuns` per active watchdog instance), `management/system-routes.ts` (`/api/system/*`, exposing `watchdog.gcRuns`), and `auth-cors.ts` own
 server infrastructure (`src/lib/bun-stream-caps.ts` owns the Bun stream-capability gate); and
