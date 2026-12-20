@@ -51,8 +51,8 @@ import { fetchDeepInfraQuota } from './vendor-probes-deepinfra';
 export { fetchDeepInfraQuota };
 import { fetchNeuralwattQuota } from './vendor-probes-neuralwatt';
 export { fetchNeuralwattQuota };
-import { parseAbliterationCredits, fetchAbliterationQuota } from './vendor-probes-abliteration';
-export { parseAbliterationCredits, fetchAbliterationQuota };
+import { parseAbliterationCredits, fetchAbliterationQuota, isCanonicalAbliterationBaseUrl } from './vendor-probes-abliteration';
+export { parseAbliterationCredits, fetchAbliterationQuota, isCanonicalAbliterationBaseUrl };
 export async function quotaFetch(providerName: string, config: OcxProviderConfig, url: string, init: RequestInit): Promise<Response> {
   const egress = resolveProviderEgress({ providerName, provider: config, url });
   return configuredOutboundFetch(url, { ...init, ...providerEgressFetchInit(egress) });
@@ -79,10 +79,8 @@ export const VENICE_BASE_URL = "https://api.venice.ai/api/v1";
 export const SYNTHETIC_BASE_URL = "https://api.synthetic.new/v2";
 export const DEEPINFRA_BASE_URL = "https://api.deepinfra.com";
 export const NEURALWATT_BASE_URL = "https://api.neuralwatt.com/v1";
-export const ABLITERATION_BASE_URL = "https://api.abliteration.ai";
 const BF16_BASE_URL = "https://api.bf16.ai";
 const BF16_ME_URL = `${BF16_BASE_URL}/v1/me`;
-
 
 function isCanonicalA6apiBaseUrl(baseUrl: string): boolean {
   const normalized = normalizedBaseUrl(baseUrl);
@@ -233,11 +231,6 @@ export function isCanonicalDeepInfraBaseUrl(baseUrl: string): boolean {
 
 export function isCanonicalNeuralwattBaseUrl(baseUrl: string): boolean {
   return normalizedBaseUrl(baseUrl) === NEURALWATT_BASE_URL;
-}
-
-export function isCanonicalAbliterationBaseUrl(baseUrl: string): boolean {
-  const normalized = normalizedBaseUrl(baseUrl);
-  return normalized === ABLITERATION_BASE_URL || normalized === `${ABLITERATION_BASE_URL}/v1`;
 }
 
 function isCanonicalBf16BaseUrl(baseUrl: string): boolean {
@@ -626,7 +619,6 @@ async function fetchBf16Quota(provider: string, config: OcxProviderConfig): Prom
   return keyReport(provider, "bf16:account-me", quota, config, apiKey, undefined, { bindCredential: true });
 }
 
-
 function quotaResetAt(row: Record<string, unknown>): number | undefined {
   return normalizeResetAt(row.resetTime ?? row.resetAt ?? row.reset_time ?? row.reset_at);
 }
@@ -947,7 +939,6 @@ export async function fetchCommandCodeQuota(provider: string, config: OcxProvide
   // Rolling windows and the credit balance both gate inference on this bearer.
   return keyReport(provider, "command-code:credits", quota, config, bearer, quota);
 }
-
 
 type KeyQuotaReader = (name: string, provider: OcxProviderConfig) => Promise<ProviderQuotaProbeResult>;
 

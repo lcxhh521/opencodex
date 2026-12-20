@@ -8,9 +8,16 @@ import { AUTHORITATIVE_EMPTY_QUOTA, TERMINAL_QUOTA_FAILURE, keyReport, type Prov
 import type { ProviderQuota } from "../quota-types";
 import type { OcxProviderConfig } from "../../types";
 import { resolveProviderApiKey } from "../key-store";
-import { quotaFetch, ABLITERATION_BASE_URL, isCanonicalAbliterationBaseUrl } from "./vendor-probes-key";
+import { quotaFetch } from "./vendor-probes-key";
+import { normalizedBaseUrl } from "./canonical-code-base-url";
 
+export const ABLITERATION_BASE_URL = "https://api.abliteration.ai";
 const ABLITERATION_CREDITS_URL = `${ABLITERATION_BASE_URL}/v1/credits`;
+
+export function isCanonicalAbliterationBaseUrl(baseUrl: string): boolean {
+  const normalized = normalizedBaseUrl(baseUrl);
+  return normalized === ABLITERATION_BASE_URL || normalized === `${ABLITERATION_BASE_URL}/v1`;
+}
 
 /**
  * Abliteration `GET /v1/credits` body: `{ data: { total_credits, total_usage } }`, both in USD.
