@@ -46,7 +46,7 @@
     "src/codex/shim.ts": 1246,
     "src/config.ts": 460,
     "src/providers/quota.ts": 558,
-    "src/providers/registry.ts": 232,
+    "src/providers/registry.ts": 150,
     "src/responses/state.ts": 1371,
     "src/server/index.ts": 774,
     "src/server/responses/core.ts": 210,
