@@ -124,17 +124,17 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
     return jsonResponse({ providers: listKeyLoginProviders() });
   }
 
-  {
-    const oauthLogin = await handleOauthLoginRoutes(ctx);
-    if (oauthLogin) return oauthLogin;
+  if (url.pathname === "/api/oauth/login" || url.pathname === "/api/oauth/login/cancel"
+    || url.pathname === "/api/oauth/login/code" || url.pathname === "/api/oauth/status"
+    || url.pathname === "/api/oauth/logout") {
+    return handleOauthLoginRoutes(ctx);
   }
 
   // Multiauth account management: list a provider's logged-in accounts, switch the active
   // one, or remove one. Emails and accountLabel follow privacy.maskEmails, maskedLabel is always
   // masked, and tokens never leave the store.
-  {
-    const accountsGet = await handleOauthAccountsGetRoute(ctx);
-    if (accountsGet) return accountsGet;
+  if (url.pathname === "/api/oauth/accounts" && req.method === "GET") {
+    return handleOauthAccountsGetRoute(ctx);
   }
   if (url.pathname === "/api/oauth/accounts/affinity-reset" && req.method === "PUT") {
     const body = await readManagementJsonBodyOr(req, {});
@@ -192,18 +192,16 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
 
   if (url.pathname === "/api/oauth/accounts/auto-switch" && req.method === "PUT") return handleAnthropicAccountThreshold(req, config);
   if (url.pathname === "/api/oauth/accounts/priority" && req.method === "PUT") return handleAnthropicAccountPriority(req, config);
-  {
-    const paused = await handleOauthAccountPauseRoute(ctx);
-    if (paused) return paused;
+  if (url.pathname === "/api/oauth/accounts/pause" && req.method === "PUT") {
+    return handleOauthAccountPauseRoute(ctx);
   }
 
   // The unified pool-settings contract (#695 wp5c). The three legacy paths keep working and
   // keep their own shapes -- goldens pin them -- but this is the one an operator or a dashboard
   // should read, because it answers with the same keys for every kind and DECLARES which of
   // them that kind honours.
-  {
-    const pool = await handleOauthPoolRoutes(ctx);
-    if (pool) return pool;
+  if (url.pathname === "/api/pool/settings" || url.pathname === "/api/oauth/accounts/pool") {
+    return handleOauthPoolRoutes(ctx);
   }
 
 
@@ -246,9 +244,8 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
     }
   }
 
-  {
-    const imported = await handleOauthAccountsImportRoute(ctx);
-    if (imported) return imported;
+  if (url.pathname === "/api/oauth/accounts/import" && req.method === "POST") {
+    return handleOauthAccountsImportRoute(ctx);
   }
 
   if (url.pathname === "/api/oauth/accounts/alias" && req.method === "PUT") {
@@ -265,13 +262,15 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
     if (!(await setAccountAlias(provider, accountId, alias || undefined))) return jsonResponse({ error: "account not found" }, 404);
     return jsonResponse({ ok: true, provider, accountId, alias: alias || null });
   }
-  {
-    const removed = await handleOauthAccountsDeleteRoute(ctx);
-    if (removed) return removed;
+  if (url.pathname === "/api/oauth/accounts" && req.method === "DELETE") {
+    return handleOauthAccountsDeleteRoute(ctx);
   }
 
-  const keyRoute = await handleProviderKeyRoutes(ctx);
-  if (keyRoute) return keyRoute;
+  if (url.pathname === "/api/keys" || url.pathname.startsWith("/api/keys/")
+    || url.pathname === "/api/providers/keys" || url.pathname.startsWith("/api/providers/keys/")
+    || url.pathname === "/api/providers/keychain") {
+    return handleProviderKeyRoutes(ctx);
+  }
 
   return null;
 }
