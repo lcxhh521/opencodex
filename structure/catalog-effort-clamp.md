@@ -77,7 +77,7 @@ Routed rows advertise Persistent only when the provider's per-model ladder expli
 and the matching native pin supplies valid Persistent metadata. Only the two Persistent message
 fields are copied, and the runtime compatibility clamp removes the level on older clients.
 
-`persistEffortClamp` in `src/codex/runtime.ts` compares the existing diagnostic's runtime path and
+`persistEffortClamp` in `src/codex/runtime-clamp.ts` compares the existing diagnostic's runtime path and
 version and the order-independent sets of removed efforts and affected models before writing.
 An unchanged observation preserves file bytes and its timestamp and returns false; a new nonempty
 observation is atomically persisted and returns true. An empty or absent diagnostic clears the
