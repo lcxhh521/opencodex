@@ -442,29 +442,16 @@ export function applyProviderPatchFields(
     }
     touched = true;
   }
-  if (Object.hasOwn(rawBody, "retainModels")) {
-    const value = rawBody.retainModels;
-    if (value === null) {
-      delete next.retainModels;
-    } else {
-      const error = nonBlankStringArrayConfigError(value, "retainModels");
+  for (const field of ["retainModels", "embeddingModels", "omitReasoningEffortWithToolsModels"] as const) {
+    if (!Object.hasOwn(rawBody, field)) continue;
+    const value = rawBody[field];
+    if (value === null) delete next[field];
+    else {
+      const error = nonBlankStringArrayConfigError(value, field);
       if (error) return { error };
       const models = normalizeNonBlankStringArray(value as string[]);
-      if (models.length > 0) next.retainModels = models;
-      else delete next.retainModels;
-    }
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "omitReasoningEffortWithToolsModels")) {
-    const value = rawBody.omitReasoningEffortWithToolsModels;
-    if (value === null) {
-      delete next.omitReasoningEffortWithToolsModels;
-    } else {
-      const error = nonBlankStringArrayConfigError(value, "omitReasoningEffortWithToolsModels");
-      if (error) return { error };
-      const models = normalizeNonBlankStringArray(value as string[]);
-      if (models.length > 0) next.omitReasoningEffortWithToolsModels = models;
-      else delete next.omitReasoningEffortWithToolsModels;
+      if (models.length > 0) next[field] = models;
+      else delete next[field];
     }
     touched = true;
   }
@@ -542,4 +529,3 @@ export function applyProviderPatchFields(
   return { next, touched, editorTouched, enablingOpenAi, headersTouched };
 }
 
-/** Validate the canonical OpenAI soft-budget overlay against a fresh registry seed. */
