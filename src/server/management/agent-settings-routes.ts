@@ -1,6 +1,13 @@
 import { handleCodexFeatureRoutes } from "./agent-feature-routes";
 import { handleInjectionModelRoutes } from "./injection-model-routes";
 import { handleAgentModelPolicyRoutes } from "./agent-model-policy-routes";
+import { handleGrokAgentRoutes } from "./grok-agent-routes";
+export {
+  GROK_APPLY_TERMINAL_MS,
+  grokApplyFlightSnapshot,
+  runGrokApplyFlightForTests,
+  setGrokApplyFlightTestHooks,
+} from "./grok-agent-routes";
 import { prepareClaudeCodePatch } from "./claude-code-settings-patch";
 import { beginCodexCliSelectionParentWriteAsync, withCodexCliSelectionParentWriteAsync,
   CodexCliSelectionMutationBusyError, type CodexCliSelectionAsyncParentWrite } from "../../codex/cli-update-selection-gate";
@@ -113,67 +120,6 @@ import { isPlainRecord, parseDebugLogQuery, tokPerSecondResult, unavailableCostR
 import type { MetricUnavailableReason, TokPerSecondResult, CostEstimateReason, CostResult, MetricSource } from "./shared";
 import { readManagementJsonBody, readOptionalManagementJsonBody, rethrowManagementBodyTooLarge } from "./body";
 
-const GROK_APPLY_JOIN_MS = 120_000;
-export const GROK_APPLY_TERMINAL_MS = 10 * 60_000;
-const grokApplyEncoder = new TextEncoder();
-let grokApplyFlight: { startedAt: number; promise: Promise<unknown>; bytes: number } | null = null;
-let grokApplyHighWaterBytes = 0;
-let grokApplyTestHooks: { now?: () => number; run?: () => Promise<unknown> } | null = null;
-
-class GrokApplyBusyError extends Error {}
-
-export function grokApplyFlightSnapshot(): { currentBytes: number; highWaterBytes: number; active: number } {
-  return {
-    currentBytes: grokApplyFlight?.bytes ?? 0,
-    highWaterBytes: grokApplyHighWaterBytes,
-    active: grokApplyFlight ? 1 : 0,
-  };
-}
-
-function runGrokApplyFlight(): Promise<unknown> {
-  const at = grokApplyTestHooks?.now?.() ?? Date.now();
-  const current = grokApplyFlight;
-  if (current) {
-    const age = at - current.startedAt;
-    if (age < GROK_APPLY_JOIN_MS) return current.promise;
-    if (age <= GROK_APPLY_TERMINAL_MS) return Promise.reject(new GrokApplyBusyError("grok_apply_busy"));
-    // A permanently hung operation must not monopolize the singleton forever. Its
-    // eventual finally is identity-checked, so it cannot clear a replacement flight.
-    if (grokApplyFlight === current) grokApplyFlight = null;
-  }
-
-  const flight = { startedAt: at, promise: Promise.resolve() as Promise<unknown>, bytes: 0 };
-  flight.promise = (grokApplyTestHooks?.run ?? (async () => {
-    const [{ syncGrokConfig }, { readRuntimePort }] = await Promise.all([
-      import("../../grok/sync"),
-      import("../../config/process-state"),
-    ]);
-    const currentConfig = loadConfig();
-    const runtime = readRuntimePort(process.pid);
-    const port = runtime?.port ?? currentConfig.port;
-    const hostname = runtime?.hostname ?? currentConfig.hostname;
-    flight.bytes = grokApplyEncoder.encode(JSON.stringify(currentConfig)).byteLength
-      + grokApplyEncoder.encode(hostname ?? "").byteLength;
-    grokApplyHighWaterBytes = Math.max(grokApplyHighWaterBytes, flight.bytes);
-    return syncGrokConfig(port, currentConfig, hostname !== undefined ? { hostname } : {});
-  }))().finally(() => {
-    if (grokApplyFlight === flight) grokApplyFlight = null;
-  });
-  grokApplyFlight = flight;
-  return flight.promise;
-}
-
-export function runGrokApplyFlightForTests(): Promise<unknown> {
-  return runGrokApplyFlight();
-}
-
-export function setGrokApplyFlightTestHooks(
-  hooks: { now?: () => number; run?: () => Promise<unknown> } | null,
-): void {
-  grokApplyTestHooks = hooks;
-  grokApplyFlight = null;
-  grokApplyHighWaterBytes = 0;
-}
 import { managementInferencePort, type ManagementContext } from "./context";
 import { handleClaudeDesktopAgentRoutes } from "./claude-desktop-agent-routes";
 import { handleClaudeCodeAgentRoutes } from "./claude-code-agent-routes";
@@ -315,62 +261,17 @@ async function handleAgentSettingsRoutesImpl(ctx: ManagementContext): Promise<Re
   // Grok Build: view of the managed fence in ~/.grok/config.toml plus the candidate
   // catalog and the user's selection. The fence itself is still written ONLY by
   // injectGrokConfig — the write routes below carry no path/host/port/body input.
-  if (url.pathname === "/api/grok" && req.method === "GET") {
-    try {
-      const { readGrokStatus } = await import("../../grok/status");
-      // `candidates` is the full visible catalog the fence WOULD carry, so the page can
-      // show a switch for a model the user has already excluded. Aliases come from
-      // `status.models` — the writer's output — never computed client-side.
-      return jsonResponse({
-        ...readGrokStatus(),
-        candidates: await fetchGrokCandidateModels(config),
-        excluded: config.grokExcludedModels ?? [],
-      });
-    } catch (error) {
-      return jsonResponse({ error: error instanceof Error ? error.message : String(error) }, 400);
-    }
+  {
+    const grok = await handleGrokAgentRoutes(ctx);
+    if (grok) return grok;
   }
 
   // Writes CONFIG only. ~/.grok/config.toml is still written exclusively by
   // injectGrokConfig, through the apply route below — this route cannot touch that file.
-  if (url.pathname === "/api/grok/selection" && req.method === "PUT") {
-    let body: { excluded?: unknown };
-    try { body = await readManagementJsonBody(req); } catch (error) { rethrowManagementBodyTooLarge(error); return jsonResponse({ error: "invalid JSON body" }, 400); }
-    const raw = body.excluded;
-    if (!Array.isArray(raw) || raw.some(entry => typeof entry !== "string" || entry.length === 0)) {
-      return jsonResponse({ error: "excluded must be an array of model ids" }, 400);
-    }
-    // Dedupe + sort so the stored list is stable, and cap it so a hostile client
-    // cannot grow config.json without bound.
-    const excluded = [...new Set(raw as string[])].sort();
-    if (excluded.length > 2000) return jsonResponse({ error: "excluded list is too large" }, 400);
-    await settleConfigRoot(configRoot(), () => {
-      if (excluded.length === 0) deleteConfigTopLevelKey(config, "grokExcludedModels");
-      else config.grokExcludedModels = excluded;
-      saveConfigPreservingClaudeCode(config);
-    });
-    return jsonResponse({ ok: true, excluded });
-  }
 
   // Re-runs the SAME sync the CLI runs. All guards (no-grok-home, non-loopback refusal,
   // orphaned marker, backup, alias reservation) live in injectGrokConfig and are not
   // duplicated here. Accepts no body: every input comes from persisted state.
-  if (url.pathname === "/api/grok/apply" && req.method === "POST") {
-    try {
-      const result = await runGrokApplyFlight() as Awaited<ReturnType<typeof import("../../grok/sync")["syncGrokConfig"]>>;
-      // A policy skip (non-loopback, no ~/.grok) is not a server error: report it as a
-      // result the page can explain rather than a 500 the user cannot act on.
-      return jsonResponse({
-        ok: result.ok,
-        changed: result.changed,
-        message: result.message,
-        ...(result.skippedReason ? { skippedReason: result.skippedReason } : {}),
-      }, result.ok ? 200 : 500);
-    } catch (error) {
-      if (error instanceof GrokApplyBusyError) return jsonResponse({ error: "grok_apply_busy" }, 409);
-      return jsonResponse({ error: error instanceof Error ? error.message : String(error) }, 400);
-    }
-  }
 
   // Claude Desktop profile: routed/native model assignments for the Desktop 3P config.
   {
