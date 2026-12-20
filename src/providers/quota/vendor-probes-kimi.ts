@@ -12,6 +12,12 @@ import { getTokenForAccountQuotaProbe } from "./account-cache";
 import { KIMI_CODE_BASE_URL, normalizedBaseUrl } from "./canonical-code-base-url";
 import { quotaFetch, quotaResetAt } from "./vendor-probes-key";
 
+/**
+ * Kimi's regional (kimi.ai) Coding API. Its `/usages` answers a Coding Plan API key the same way
+ * the kimi.com origin does (#8332). Only key auth may use it: the probe then calls the origin that
+ * already receives this key for inference, so it adds no credential destination. OAuth tokens
+ * stay on the kimi.com origin they were issued for.
+ */
 const KIMI_CODE_REGIONAL_BASE_URL = "https://api.kimi.ai/coding/v1";
 
 /**
@@ -183,8 +189,3 @@ export async function fetchKimiQuota(provider: string, config: OcxProviderConfig
   const quota = parseKimiQuotaPayload(await readQuotaJson(response));
   return quota ? keyReport(provider, "kimi:usages", quota, config, accessToken, quota) : null;
 }
-
-/**
- * Command Code rolling window: `{ cap, used, resetAt }` off /v1/billing/credits,
- * normalized to a percent with an optional reset timestamp.
- */
