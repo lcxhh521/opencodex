@@ -1,0 +1,469 @@
+/**
+ * PUT /api/combos.
+ */
+import { saveConfigPreservingClaudeCode } from "../../config";
+import { CODEX_ACCOUNT_NAMESPACE_COMBO_ALIAS_COLLISION_ERROR, codexAccountNamespaceForModel } from "../../codex/account-namespace-match";
+import { mergeModelCapabilities, modelCapabilitiesConfigError } from "../../config/provider-validation";
+import { modelRecordValue } from "../../reasoning-effort";
+import { commitProviderPatch } from "./provider-patch-transaction";
+import { ConfigWritePublishedError } from "../../config/persist-unlocked";
+import { readConfigFileSnapshot } from "../../config/diagnostics";
+import { customRowInputModalities, isVisionSidecarConsumer, modelAcceptsImageInput } from "../../vision/eligibility";
+import type { OcxComboConfig } from "../../types";
+import { notifyLiveConfigObservers, reconcileLiveStateStores } from "../../lib/state-store-registrations";
+import { jsonResponse } from "../auth-cors";
+import { isPlainRecord } from "./shared";
+import { ComboRevisionConflict } from "./combo-routes";
+import type { ManagementContext } from "./context";
+import { readManagementJsonBody, rethrowManagementBodyTooLarge } from "./body";
+import { shadowCallTargetError } from "./shadow-call-validation";
+import { decisionModelRouteError, normalizeDecisionModelSelector } from "./decision-model-validation";
+import { comboConfigIssues, resolveComboId } from "../../combos/types";
+import { sparseComboConfig, comboRevision, adoptStoredCombos, parseVisionSidecarTargets } from "./combo-routes";
+
+export async function handleComboPutRoute(ctx: ManagementContext): Promise<Response | null> {
+  const { req, url, config, deps, convergeCodexCatalog, syncClaudeAgentDefsBestEffort } = ctx;
+    if (url.pathname === "/api/combos" && req.method === "PUT") {
+      let rawBody: unknown;
+      try { rawBody = await readManagementJsonBody(req); } catch (error) { rethrowManagementBodyTooLarge(error); return jsonResponse({ error: "invalid JSON body" }, 400); }
+      if (!isPlainRecord(rawBody)) {
+        return jsonResponse({ error: "request body must be an object" }, 400);
+      }
+      const body = rawBody;
+      if (typeof body.id !== "string" || !body.id.trim()) {
+        return jsonResponse({ error: "id is required and must be a string" }, 400);
+      }
+      const id = body.id.trim();
+      if (body.ifRevision !== undefined && typeof body.ifRevision !== "string") {
+        return jsonResponse({ error: "ifRevision must be a string" }, 400);
+      }
+      if (body.ifAbsent !== undefined && body.ifAbsent !== true) {
+        return jsonResponse({ error: "ifAbsent must be true when present" }, 400);
+      }
+      // Create-only: refuse instead of replacing a combo another writer created under this id.
+      const ifAbsent = body.ifAbsent === true;
+      if (ifAbsent && (body.ifRevision !== undefined || body.renameFrom !== undefined)) {
+        return jsonResponse({ error: "ifAbsent cannot be combined with ifRevision or renameFrom" }, 400);
+      }
+      let renameFrom: string | undefined;
+      if (body.renameFrom !== undefined) {
+        if (typeof body.renameFrom !== "string" || !body.renameFrom.trim()) {
+          return jsonResponse({ error: "renameFrom must be a non-empty string" }, 400);
+        }
+        renameFrom = body.renameFrom.trim();
+        if (renameFrom === id) {
+          return jsonResponse({ error: "renameFrom must differ from id" }, 400);
+        }
+        if (!Object.hasOwn(config.combos ?? {}, renameFrom) && body.ifRevision === undefined) {
+          return jsonResponse({ error: `combo "${renameFrom}" does not exist` }, 400);
+        }
+      }
+      const {
+        clearComboSelectionState,
+        clearComboTargetCooldowns,
+        comboDisabledModelId,
+        comboDisabledModelSelectors,
+        comboModelId,
+        comboPublicModelId,
+        normalizeComboConfig,
+      } = await import("../../combos");
+      const sourceId = renameFrom ?? id;
+      const previous = config.combos?.[sourceId];
+      if (body.ifRevision !== undefined && (!previous || comboRevision(previous) !== body.ifRevision)) {
+        return jsonResponse({ error: "combo revision conflict", code: "combo_revision_conflict" }, 409);
+      }
+      if (ifAbsent && previous) {
+        return jsonResponse({ error: "combo revision conflict", code: "combo_revision_conflict" }, 409);
+      }
+      if (renameFrom && Object.hasOwn(config.combos ?? {}, id)) {
+        // A conditional rename reports an occupied destination as a conflict wherever it was seen.
+        if (body.ifRevision !== undefined) {
+          return jsonResponse({ error: "combo revision conflict", code: "combo_revision_conflict" }, 409);
+        }
+        return jsonResponse({ error: `combo "${id}" already exists` }, 400);
+      }
+      if (!isPlainRecord(body.combo)) {
+        return jsonResponse({ error: "combo must be an object" }, 400);
+      }
+      const requestedCombo: Record<string, unknown> = body.combo;
+      const savedFailoverOptions: Record<string, true> = {};
+      if (requestedCombo.strategy === undefined || requestedCombo.strategy === "failover") {
+        for (const key of ["quotaOnlyFallback", "preserveFallbackModel"] as const) {
+          if (!Object.hasOwn(requestedCombo, key) && previous?.[key] === true) savedFailoverOptions[key] = true;
+        }
+      }
+      const effectiveCombo = {
+        ...requestedCombo,
+        ...savedFailoverOptions,
+        // Clients that do not expose this opt-in must preserve it on unrelated edits.
+        ...(!Object.hasOwn(requestedCombo, "cooldownReprobe") && previous?.cooldownReprobe !== undefined
+          ? { cooldownReprobe: previous.cooldownReprobe }
+          : {}),
+        ...(!Object.hasOwn(requestedCombo, "decisionQuotaSignals") && requestedCombo.strategy === "jev" && previous?.decisionQuotaSignals !== undefined ? { decisionQuotaSignals: previous.decisionQuotaSignals } : {}),
+        ...(!Object.hasOwn(requestedCombo, "jevEffortMode") && requestedCombo.strategy === "jev" && previous?.jevEffortMode !== undefined ? { jevEffortMode: previous.jevEffortMode } : {}),
+        ...(!Object.hasOwn(requestedCombo, "decisionQuotaTiers") && requestedCombo.strategy === "jev" && previous?.decisionQuotaTiers !== undefined ? { decisionQuotaTiers: previous.decisionQuotaTiers } : {}),
+        // The dashboard does not edit the session pin (#7525): an omitted field keeps it on a JEV save.
+        ...(!Object.hasOwn(requestedCombo, "sessionPin") && requestedCombo.strategy === "jev" && previous?.sessionPin != null ? { sessionPin: previous.sessionPin } : {}),
+        ...(!Object.hasOwn(requestedCombo, "allowMeteredTargets") && previous?.allowMeteredTargets === true
+          ? { allowMeteredTargets: true }
+          : {}),
+        ...(!Object.hasOwn(requestedCombo, "cooldownMs") && previous?.cooldownMs !== undefined
+          ? { cooldownMs: previous.cooldownMs }
+          : {}),
+        ...(!Object.hasOwn(requestedCombo, "waitForCooldownMs") && previous?.waitForCooldownMs !== undefined
+          ? { waitForCooldownMs: previous.waitForCooldownMs }
+          : {}),
+        // Same reason as defaultEffortMode below: the dashboard does not expose the
+        // last-resort policy, so a GUI round-trip that omits it must not delete it (#5736).
+        ...(!Object.hasOwn(requestedCombo, "cooldownWaitPolicy") && previous?.cooldownWaitPolicy !== undefined
+          ? { cooldownWaitPolicy: previous.cooldownWaitPolicy }
+          : {}),
+        // #5687: an API or CLI client that omits these must not reset them. The dashboard
+        // sends both explicitly, so switching back to auto/strict there still replaces them.
+        ...(!Object.hasOwn(requestedCombo, "reasoningEffortMode") && previous?.reasoningEffortMode !== undefined
+          ? { reasoningEffortMode: previous.reasoningEffortMode }
+          : {}),
+        ...(!Object.hasOwn(requestedCombo, "imageInput") && previous?.imageInput !== undefined
+          ? { imageInput: previous.imageInput }
+          : {}),
+        ...(!Object.hasOwn(requestedCombo, "capabilityPolicy") && previous?.capabilityPolicy !== undefined
+          ? { capabilityPolicy: previous.capabilityPolicy }
+          : {}),
+        ...(!Object.hasOwn(requestedCombo, "contextWindowPolicy") && previous?.contextWindowPolicy !== undefined
+          ? { contextWindowPolicy: previous.contextWindowPolicy }
+          : {}),
+        ...(!Object.hasOwn(requestedCombo, "onUnservable") && previous?.onUnservable !== undefined
+          ? { onUnservable: previous.onUnservable }
+          : {}),
+        // #7229: the dashboard does not edit the row description, so a round trip that omits it
+        // (including a rename) keeps it. An explicit empty string still clears it.
+        ...(!Object.hasOwn(requestedCombo, "description") && previous?.description !== undefined
+          ? { description: previous.description }
+          : {}),
+        // `lastResort` rides on each target, so a GUI that re-sends the target list without the
+        // flag would strip it. Carry it over per target, matched on provider+model.
+        ...(Array.isArray(requestedCombo.targets) && Array.isArray(previous?.targets)
+          ? {
+              targets: requestedCombo.targets.map(target => {
+                // A non-record entry stays as the client sent it so comboConfigIssues reports it.
+                // Reading `lastResort` off it here would throw in place of that structured 400.
+                if (!isPlainRecord(target)) return target;
+                if (["lastResort", "metered"].every(key => Object.hasOwn(target, key))) return target;
+                const rawProvider = target.provider;
+                const rawModel = target.model;
+                if (typeof rawProvider !== "string" || typeof rawModel !== "string") return target;
+                // Identity is trimmed on both sides: the normalizer trims too, so a re-sent
+                // " b " must still match the stored "b" instead of losing the flag.
+                const provider = rawProvider.trim();
+                const model = rawModel.trim();
+                const before = previous.targets.find(
+                  candidate => candidate.provider === provider && candidate.model === model,
+                );
+                // `metered` is carried the same way: dropping it on a GUI round-trip would open a
+                // pay-per-use target to every issued key.
+                return {
+                  ...target,
+                  ...(!Object.hasOwn(target, "lastResort") && before?.lastResort ? { lastResort: true } : {}),
+                  ...(!Object.hasOwn(target, "metered") && before?.metered ? { metered: true } : {}),
+                };
+              }),
+            }
+          : {}),
+        // The dashboard does not expose this advanced CLI/API policy. Preserve it when
+        // a GUI round-trip omits the field instead of silently downgrading to fallback.
+        ...(!Object.hasOwn(requestedCombo, "defaultEffortMode") && previous?.defaultEffortMode !== undefined
+          ? { defaultEffortMode: previous.defaultEffortMode }
+          : {}),
+        // An API or CLI round-trip of a JEV combo that omits these keeps them; the dashboard sends
+        // both explicitly (null = default). Switching to another strategy drops them rather than
+        // failing validation.
+        ...(!Object.hasOwn(requestedCombo, "decisionProvider")
+          && !Object.hasOwn(requestedCombo, "decisionModel")
+          && previous?.decisionProvider !== undefined
+          && requestedCombo.strategy === "jev"
+          ? { decisionProvider: previous.decisionProvider }
+          : {}),
+        ...(!Object.hasOwn(requestedCombo, "decisionModel")
+          && !Object.hasOwn(requestedCombo, "decisionProvider")
+          && previous?.decisionModel !== undefined
+          && requestedCombo.strategy === "jev"
+          ? { decisionModel: previous.decisionModel }
+          : {}),
+        ...(!Object.hasOwn(requestedCombo, "decisionTimeoutMs")
+          && previous?.decisionTimeoutMs !== undefined
+          && requestedCombo.strategy === "jev"
+          ? { decisionTimeoutMs: previous.decisionTimeoutMs }
+          : {}),
+      };
+      const nextCombos = { ...(config.combos ?? {}) };
+      if (renameFrom) delete nextCombos[renameFrom];
+      nextCombos[id] = effectiveCombo as unknown as OcxComboConfig;
+      const prospectiveConfig = { ...config, combos: nextCombos };
+      // Decision routes follow the same combo identity migration as agent/shadow references,
+      // retaining any synthetic suffix while resolving the old identity against the old map.
+      if (previous) {
+        const nextPublicModel = comboPublicModelId(id, nextCombos[id]!);
+        for (const [otherId, combo] of Object.entries(nextCombos)) {
+          if (otherId === id || typeof combo.decisionModel !== "string") continue;
+          const model = combo.decisionModel.trim();
+          const selector = normalizeDecisionModelSelector(config, model);
+          if (resolveComboId(config, selector) !== sourceId) continue;
+          const nextSelector = selector === comboModelId(sourceId) ? comboModelId(id) : nextPublicModel;
+          nextCombos[otherId] = { ...combo, decisionModel: nextSelector + model.slice(selector.length) };
+        }
+      }
+      const validationOptions = {
+        requireEnabledTarget: true,
+        requireUsableDecisionService: true,
+        combos: nextCombos,
+        excludeComboId: sourceId,
+        normalizeDecisionModel: (model: string) => normalizeDecisionModelSelector(prospectiveConfig, model),
+      };
+      // `field` names the top-level combo field of the first issue, so a client can tell a target or
+      // JEV-setting refusal from an alias or rename one without parsing the message (#7579).
+      const invalid = comboConfigIssues(id, effectiveCombo, config.providers, validationOptions)[0];
+      if (invalid) {
+        const field = invalid.path[0];
+        return jsonResponse({ error: invalid.message, ...(typeof field === "string" ? { field } : {}) }, 400);
+      }
+      for (const [otherId, combo] of Object.entries(nextCombos)) {
+        if (typeof combo.decisionModel !== "string") continue;
+        const issue = otherId === id ? undefined : comboConfigIssues(otherId, combo, config.providers, {
+          combos: nextCombos,
+          normalizeDecisionModel: validationOptions.normalizeDecisionModel,
+        }).find(issue => issue.path[0] === "decisionModel");
+        const routeError = issue?.message ?? decisionModelRouteError(prospectiveConfig, otherId, combo.decisionModel);
+        if (routeError) return jsonResponse({ error: issue ? `combo "${otherId}": ${routeError}` : routeError }, 400);
+      }
+      const normalized = normalizeComboConfig(effectiveCombo as unknown as OcxComboConfig);
+      const sidecarParsed = parseVisionSidecarTargets(
+        body.visionSidecarTargets,
+        new Set(normalized.targets.map((target) => `${target.provider}/${target.model}`)),
+      );
+      if (sidecarParsed.error) return jsonResponse({ error: sidecarParsed.error }, 400);
+      const sidecarPatches = new Map<string, Record<string, { inputModalities: string[] }>>();
+      if (sidecarParsed.targets?.length) {
+        if (normalized.imageInput === "disabled") {
+          return jsonResponse({ error: "visionSidecarTargets requires imageInput not disabled" }, 400);
+        }
+        for (const { provider, model } of sidecarParsed.targets) {
+          const providerRow = config.providers?.[provider];
+          if (!providerRow) {
+            return jsonResponse({ error: `visionSidecarTargets entry "${provider}/${model}" has no configured provider` }, 400);
+          }
+          // A text-only declaration would HIDE a real capability; never overwrite one.
+          if (modelAcceptsImageInput(config, { provider, id: model }) === true) {
+            return jsonResponse({ error: `visionSidecarTargets entry "${provider}/${model}" already accepts image input` }, 400);
+          }
+          // Already a consumer through any runtime source (exact declaration, custom row,
+          // noVisionModels, legacy record, registry enrichment): the catalog already
+          // advertises image for it. Writing the declaration again would be a no-op write.
+          if (isVisionSidecarConsumer(config, provider, model)) continue;
+          // Read the declaration the way the runtime does: exact capability axis, then the
+          // operator's custom row, then the provider's per-model modality hint. A row without
+          // text (audio-only) cannot be widened by the sidecar, and writing ["text"] on the
+          // capability axis would silently override that declaration.
+          const capabilityRow = Object.hasOwn(providerRow.modelCapabilities ?? {}, model)
+            ? providerRow.modelCapabilities?.[model] : undefined;
+          const declared = capabilityRow?.inputModalities
+            ?? customRowInputModalities(config, provider, model)
+            ?? modelRecordValue(providerRow.modelInputModalities, model);
+          if (declared !== undefined && !declared.includes("text")) {
+            return jsonResponse({ error: `visionSidecarTargets entry "${provider}/${model}" is declared without text input; the Vision Sidecar cannot cover it` }, 400);
+          }
+          const patch = sidecarPatches.get(provider) ?? {};
+          patch[model] = { inputModalities: ["text"] };
+          sidecarPatches.set(provider, patch);
+        }
+        for (const [providerName, patch] of sidecarPatches) {
+          // Validate the map that will be persisted, not just the patch: a provider already at
+          // the modelCapabilities cap would otherwise save an oversized map that load-time
+          // sanitization truncates, silently dropping the new text-only declaration.
+          const merged = mergeModelCapabilities(config.providers?.[providerName]?.modelCapabilities, patch);
+          const error = modelCapabilitiesConfigError(patch) ?? (merged ? modelCapabilitiesConfigError(merged) : null);
+          if (error) return jsonResponse({ error: `visionSidecarTargets for provider "${providerName}": ${error}` }, 400);
+        }
+      }
+      // Persist only non-default identity/capability fields so config stays sparse.
+      // Capability defaults (`imageInput`, `reasoningEffortMode`) go through the same
+      // helper the GET/PUT responses use, so the wire shape and the stored shape cannot drift.
+      const {
+        alias: normalizedAlias,
+        nativeAlias: normalizedNativeAlias,
+        displayName: normalizedDisplayName,
+        ...normalizedBase
+      } = sparseComboConfig(normalized);
+      const stored: OcxComboConfig = {
+        ...normalizedBase,
+        // The normalizer gives every target an explicit `lastResort: false`; persisting that
+        // would add a noise key to every target of every combo, including ones that never use
+        // the policy (#5736). Only the opt-in value is stored, matching how the combo-level
+        // policy is handled in sparseComboConfig.
+        targets: normalizedBase.targets.map(({ lastResort, metered, modelProfile, ...target }) => ({
+          ...target,
+          ...(lastResort ? { lastResort: true } : {}),
+          ...(metered ? { metered: true } : {}),
+          ...(modelProfile ? { modelProfile } : {}),
+        })),
+        ...(normalizedAlias ? { alias: normalizedAlias } : {}),
+        ...(normalizedNativeAlias ? { nativeAlias: true } : {}),
+        ...(normalizedDisplayName ? { displayName: normalizedDisplayName } : {}),
+      };
+      const oldPublicModel = previous ? comboPublicModelId(sourceId, previous) : null;
+      const newPublicModel = comboPublicModelId(id, normalized);
+      const disabledIdentityChanged = previous !== undefined && (
+        renameFrom !== undefined
+        || oldPublicModel !== newPublicModel
+        || (previous.nativeAlias === true) !== normalized.nativeAlias
+      );
+      const oldDisabledSelectors = disabledIdentityChanged
+        ? new Set(comboDisabledModelSelectors(sourceId, previous))
+        : new Set<string>();
+      const newDisabledModel = comboDisabledModelId(id, normalized);
+      if (codexAccountNamespaceForModel(config.codexAccountNamespaces, newPublicModel)) {
+        return jsonResponse({ error: CODEX_ACCOUNT_NAMESPACE_COMBO_ALIAS_COLLISION_ERROR }, 409);
+      }
+      nextCombos[id] = stored;
+      let shouldSyncClaudeAgentDefs = false;
+      const migratedModels = new Map<string, string>();
+      if (oldPublicModel && oldPublicModel !== newPublicModel && previous?.nativeAlias !== true) {
+        migratedModels.set(oldPublicModel, newPublicModel);
+      }
+      if (renameFrom) {
+        // A bare native id is ambiguous after the alias changes. Preserve it as a native route,
+        // while the unambiguous canonical combo reference follows the renamed combo.
+        migratedModels.set(
+          comboModelId(renameFrom),
+          previous?.nativeAlias === true ? comboModelId(id) : newPublicModel,
+        );
+      }
+      const currentShadowTarget = config.shadowCallIntercept?.model;
+      const migratedShadowTarget = currentShadowTarget
+        ? migratedModels.get(currentShadowTarget)
+        : undefined;
+      if (migratedShadowTarget) {
+        const targetError = shadowCallTargetError({ ...config, combos: nextCombos }, migratedShadowTarget);
+        if (targetError) return jsonResponse({ error: targetError }, 400);
+      }
+      // One atomic transaction: a failed save must restore the combo, the capability
+      // declarations, and every migrated reference together, never partially.
+      try {
+        commitProviderPatch(config, () => {
+          const current = config.combos?.[sourceId];
+          if (body.ifRevision !== undefined && (!current || comboRevision(current) !== body.ifRevision)) throw new ComboRevisionConflict();
+          if (ifAbsent && current) throw new ComboRevisionConflict();
+          if ((body.ifRevision !== undefined || ifAbsent) && !deps.saveConfigPreservingClaudeCode) {
+            const persisted = readConfigFileSnapshot({ passive: true }).diagnostics;
+            if (persisted.source !== "file") throw new Error("config unavailable");
+            const storedCombos = persisted.config.combos ?? {};
+            if (ifAbsent) {
+              if (Object.hasOwn(storedCombos, id)) throw new ComboRevisionConflict(storedCombos);
+            } else {
+              const durable = storedCombos[sourceId];
+              if (!durable || comboRevision(durable) !== body.ifRevision) throw new ComboRevisionConflict(storedCombos);
+              // A conditional rename also needs the destination to be free in the stored config.
+              if (renameFrom && Object.hasOwn(storedCombos, id)) throw new ComboRevisionConflict(storedCombos);
+            }
+          }
+          config.combos = nextCombos;
+          if (migratedModels.size > 0) {
+            const migrateReference = (model: string): string => migratedModels.get(model) ?? model;
+            const migrateAgentReference = (model: string): string => {
+              const migrated = migrateReference(model);
+              if (migrated !== model) shouldSyncClaudeAgentDefs = true;
+              return migrated;
+            };
+            if (config.subagentModels) {
+              config.subagentModels = [...new Set(config.subagentModels.map(migrateAgentReference))];
+            }
+            if (config.injectionModel && migratedModels.has(config.injectionModel)) {
+              config.injectionModel = migrateReference(config.injectionModel);
+            }
+            if (config.shadowCallIntercept?.model && migratedModels.has(config.shadowCallIntercept.model)) {
+              config.shadowCallIntercept = {
+                ...config.shadowCallIntercept,
+                model: migrateReference(config.shadowCallIntercept.model),
+              };
+            }
+            if (config.claudeCode) {
+              const claudeCode = { ...config.claudeCode };
+              for (const field of ["model", "smallFastModel"] as const) {
+                if (claudeCode[field]) claudeCode[field] = migrateAgentReference(claudeCode[field]);
+              }
+              if (claudeCode.tierModels) {
+                claudeCode.tierModels = Object.fromEntries(
+                  Object.entries(claudeCode.tierModels).map(([tier, model]) => [tier, migrateAgentReference(model)]),
+                );
+              }
+              if (claudeCode.modelMap) {
+                claudeCode.modelMap = Object.fromEntries(
+                  Object.entries(claudeCode.modelMap).map(([source, model]) => [source, migrateAgentReference(model)]),
+                );
+              }
+              if (claudeCode.intercept?.modelMap) {
+                claudeCode.intercept = {
+                  ...claudeCode.intercept,
+                  modelMap: Object.fromEntries(
+                    Object.entries(claudeCode.intercept.modelMap).map(([pickerId, route]) => [pickerId, migrateAgentReference(route)]),
+                  ),
+                };
+              }
+              config.claudeCode = claudeCode;
+            }
+          }
+          if (oldDisabledSelectors.size > 0 && config.disabledModels) {
+            config.disabledModels = [...new Set(config.disabledModels.map(model => (
+              oldDisabledSelectors.has(model) ? newDisabledModel : model
+            )))];
+          }
+          for (const [providerName, patch] of sidecarPatches) {
+            const provider = config.providers?.[providerName];
+            if (!provider) continue;
+            const capabilities = mergeModelCapabilities(provider.modelCapabilities, patch);
+            // Re-check under the config lock: a concurrent edit may have grown the map since
+            // the pre-check, and an oversized map must never be published.
+            if (capabilities && modelCapabilitiesConfigError(capabilities)) {
+              throw new Error("modelCapabilities would exceed its limit");
+            }
+            if (capabilities === undefined) delete provider.modelCapabilities;
+            else provider.modelCapabilities = capabilities;
+          }
+        }, deps.saveConfigPreservingClaudeCode ?? saveConfigPreservingClaudeCode);
+      } catch (error) {
+        if (error instanceof ComboRevisionConflict) {
+          // The transaction has rolled back; adopt only after it, or the rollback would undo it.
+          const adopted = error.stored ? adoptStoredCombos(config, error.stored, [sourceId, id]) : [];
+          if (adopted.length > 0) {
+            // Same follow-up as a save: runtime state and the catalog track the adopted rows.
+            notifyLiveConfigObservers(config);
+            reconcileLiveStateStores();
+            for (const adoptedId of adopted) {
+              clearComboSelectionState(adoptedId);
+              clearComboTargetCooldowns(adoptedId);
+            }
+            await convergeCodexCatalog();
+          }
+          return jsonResponse({ error: "combo revision conflict", code: "combo_revision_conflict" }, 409);
+        }
+        if (!(error instanceof ConfigWritePublishedError)) {
+          return jsonResponse({ error: "combo could not be saved" }, 500);
+        }
+        // Published but bookkeeping failed: live observers (JEV quota activation) still follow the saved combo.
+        notifyLiveConfigObservers(config);
+        throw error;
+      }
+      const saved = structuredClone(config.combos![id]!);
+      reconcileLiveStateStores();
+      clearComboSelectionState(id);
+      clearComboTargetCooldowns(id);
+      if (renameFrom) {
+        clearComboSelectionState(renameFrom);
+        clearComboTargetCooldowns(renameFrom);
+      }
+      const catalogRefresh = await convergeCodexCatalog();
+      if (shouldSyncClaudeAgentDefs) await syncClaudeAgentDefsBestEffort();
+      // Wire shape matches persistence: omit default imageInput "auto".
+      return jsonResponse({ success: true, id, model: newPublicModel, combo: { ...sparseComboConfig(saved), revision: comboRevision(saved) }, catalogRefresh });
+    }
+  return null;
+}
