@@ -1,7 +1,7 @@
 import { cleanupRemovedGcpCredentials, providerGcpCredentialMarkers } from "../../providers/gcp-credential-cleanup";
-import { providerHasStoredApiKey } from "../../providers/api-keys";
 import { removeProviderWithGcpCredentials } from "./provider-gcp-credential-routes";
 import { isDeepStrictEqual } from "node:util";
+import { handleProviderListRoute } from "./provider-list-route";
 import { handleProviderReloadRoute } from "./provider-reload-route";
 import {
   hasOwnProvider,
@@ -23,7 +23,6 @@ import { shadowInterceptProviderDependency } from "./shadow-call-validation";
 import { deriveProviderPresets } from "../../providers/derive";
 import { initializeProviderModelSelection } from "../../providers/initial-model-selection";
 import { invalidModelDiscoveryHint } from "../../providers/model-discovery-diagnostic";
-import { effectiveGoogleMode, providerCodexAccountMode, providerMatchesRegistryTransport } from "../../providers/registry";
 import {
   extractModelEnvelopeRows,
   extractProviderModelItems,
@@ -48,36 +47,28 @@ import { providerRoutingQuota } from "./provider-routing-quota";
 import { probeJevDecisionProvider } from "../../combos/jev";
 import { comboDependsOnProviderRoute } from "./decision-model-validation";
 import { handleProviderKeyPacingRoutes } from "./provider-key-pacing-routes";
-import { isCanonicalOpenAiForwardProvider, supportsNativeResponsesCompactEndpoint, supportsNativeResponsesCompactionTrigger } from "../../providers/openai-tiers";
-import { clearModelCache, getProviderDiscoveryStatus } from "../../codex/model-cache";
-import { getCodexModelEntitlementStatus } from "../../codex/model-entitlements";
+import { clearModelCache } from "../../codex/model-cache";
 import { DEFAULT_PROVIDER_CONTEXT_CAP, globalContextCapValue, providerContextCaps, selectedProviderContextCaps, forgetProviderContextCap, setAllProviderContextCaps, setGlobalContextCapValue, setProviderContextCap } from "../../providers/context-cap";
 import { getProviderRegistryEntry } from "../../providers/registry";
-import { providerFastOptInEntry } from "../../providers/fast-opt-in";
 import type { OcxConfig, OcxProviderConfig } from "../../types";
 import {
   jsonResponse,
   parseProviderEditorConfigDTO,
   providerEditorConfigDTO,
   providerManagementConfigError,
-  publicProviderBaseUrl,
   type ProviderEditorConfigDTO,
 } from "../auth-cors";
-import { codexDaybreakModelOptionsResponse, codexDaybreakProviderSummary, providerCatalogCapabilityConfigError } from "./provider-capability-config";
+import { codexDaybreakModelOptionsResponse } from "./provider-capability-config";
 import {
   LOCAL_PROVIDER_RELOAD_PATH,
 } from "../../lib/local-provider-reload-contract";
 import { redactSecretString } from "../../lib/redact";
-import {
-  xaiResponsesOptInState,
-} from "../../providers/xai-responses-opt-in";
 import { dropProviderCustomModels } from "../../providers/provider-id-rewrite";
 
 import { isPlainRecord } from "./shared";
 import type { ManagementContext } from "./context";
 import { readManagementJsonBody, rethrowManagementBodyTooLarge } from "./body";
 import { anthropicInstancePublicationError, mergeProviderEditorRow } from "./provider-instance-ownership";
-import { providerTlsProfileDiagnostic } from "../../lib/provider-tls-profile";
 
 
 
@@ -109,49 +100,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
 
   if (url.pathname === "/api/providers/daybreak-models" && req.method === "GET") return jsonResponse(await codexDaybreakModelOptionsResponse(config), 200, req, config);
   if (url.pathname === "/api/providers" && req.method === "GET") {
-    return jsonResponse(Object.entries(config.providers).map(([name, p]) => ({
-      name, adapter: p.adapter, baseUrl: publicProviderBaseUrl(p.baseUrl), defaultModel: p.defaultModel,
-      hasApiKey: providerHasStoredApiKey(p),
-      // Presence only (#959 review): header names and values never leave the process.
-      hasHeaders: !!p.headers && Object.keys(p.headers).length > 0,
-      allowPrivateNetwork: p.allowPrivateNetwork === true,
-      ...(p.videoApi ? { videoApi: p.videoApi } : {}),
-      preserveResponsesReasoningContent: p.preserveResponsesReasoningContent,
-      promoteAdditionalTools: p.promoteAdditionalTools,
-      forwardAdvisorTool: p.forwardAdvisorTool,
-      liveModels: p.liveModels !== false,
-      requestPacing: p.requestPacing,
-      models: p.models ?? [],
-      contextWindow: p.contextWindow, inferContextWindow: p.inferContextWindow,
-      modelContextWindows: p.modelContextWindows, modelContextTiers: p.modelContextTiers,
-      modelCapabilities: p.modelCapabilities, modelCapabilityProbes: p.modelCapabilityProbes,
-      pinnedReasoningEffort: p.pinnedReasoningEffort, modelPinnedReasoningEfforts: p.modelPinnedReasoningEfforts,
-      modelAutoCompactTokenLimits: p.modelAutoCompactTokenLimits, modelSupportsServiceTier: p.modelSupportsServiceTier,
-      modelSuppressSyntheticMax: p.modelSuppressSyntheticMax, noStructuredOutputModels: p.noStructuredOutputModels,
-      noJsonSchemaModels: p.noJsonSchemaModels,
-      unsupportedHostedTools: p.unsupportedHostedTools,
-      unsupportedHostedToolsWithClientTools: p.unsupportedHostedToolsWithClientTools,
-      retainModels: p.retainModels, embeddingModels: p.embeddingModels,
-      omitReasoningEffortWithToolsModels: p.omitReasoningEffortWithToolsModels,
-      upstreamHttpVersion: p.upstreamHttpVersion,
-      transientRetryOn5xx: p.transientRetryOn5xx,
-      upstreamWebsocket: p.upstreamWebsocket, // Unset keeps upstream WebSocket enabled for canonical OpenAI.
-      authMode: p.authMode,
-      apiKeyTransport: p.apiKeyTransport,
-      disabled: p.disabled === true,
-      codexAccountMode: providerCodexAccountMode(name, p),
-      ...(supportsNativeResponsesCompactEndpoint(name, p) && supportsNativeResponsesCompactionTrigger(p)
-        ? { nativeOnlyCompaction: true }
-        : {}),
-      ...codexDaybreakProviderSummary(name, p),
-      ...(name === "xai" ? { xaiResponsesOptInState: xaiResponsesOptInState(p) } : {}),
-      // Only opt-in Fast lanes (Anthropic fast mode bills usage credits) get a dashboard switch.
-      ...(providerFastOptInEntry(name, p) ? { fastOptIn: { enabled: p.fastEnabled === true } } : {}),
-      discovery: p.liveModels === false ? undefined : getProviderDiscoveryStatus(name), ...providerTlsProfileDiagnostic(name, p),
-      ...(name === "openai" && isCanonicalOpenAiForwardProvider(p)
-        ? { entitlement: getCodexModelEntitlementStatus(config) }
-        : {}),
-    })));
+    return handleProviderListRoute(ctx);
   }
 
   if (url.pathname === LOCAL_PROVIDER_RELOAD_PATH && req.method === "POST") {
