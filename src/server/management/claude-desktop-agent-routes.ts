@@ -564,6 +564,5 @@ export async function handleClaudeDesktopAgentRoutes(ctx: ManagementContext): Pr
     }
   }
 
-  // Claude Code inbound settings (GUI "Claude ON" toggle + Claude page).
   return null;
 }
