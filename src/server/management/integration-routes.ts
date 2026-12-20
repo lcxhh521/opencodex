@@ -8,6 +8,7 @@
  *
  * Design of record: devlog/_fin/260802_client_toggle_api/040_wp4_management_api.md.
  */
+import { integrationCollectionResponse } from "./integration-collection-route";
 import { handleIntegrationJournalRoutes } from "./integration-journal-routes";
 import { handleIntegrationPreviewRoutes } from "./integration-preview-routes";
 import { handleIntegrationClientRoute } from "./integration-client-route";
@@ -549,34 +550,8 @@ export async function handleIntegrationRoutes(ctx: ManagementContext): Promise<R
   }
 
   if (url.pathname === "/api/client-integrations" && req.method === "GET") {
-    try {
-      const models = await loadExportModels(ctx.config);
-      const port = managementInferencePort(ctx);
-      // One store for the whole collection read: without it this route retried
-      // maintenance and counted snapshots in the default store even when the
-      // caller had bound everything else to a temp root (A-gate round 13).
-      const store = integrationStore();
-      /*
-       * The envelope carries `clientId`, but it is not restated here: WP2 and
-       * WP3 both echo `input.clientId` back in their result, and `input`
-       * IS this route's client. Writing it twice made the compiler pick the
-       * later one silently — a duplicate that could only ever hide a
-       * disagreement, never surface it.
-       */
-      const clients = await Promise.all(INTEGRATION_CLIENT_IDS.map(async clientId => {
-        if (clientId === "aside") {
-          try { return await listAsideProfileStates({ ...profileOptions.input(), models }); }
-          catch { /* Existing status projection retains a safe unresolved-path diagnostic. */ }
-        }
-        return readIntegrationState({ clientId, models, config: ctx.config, port, store, ...pathOverrides() });
-      }));
-      return jsonResponse({ clients } satisfies IntegrationStateListEnvelope, 200, req, ctx.config);
-    } catch (error) {
-      return internalErrorResponse(error, ctx);
-    }
+    return integrationCollectionResponse(ctx, profileOptions);
   }
-
-
 
   if (url.pathname === "/api/client-integrations/journal") {
     return handleIntegrationJournalRoutes(ctx);
