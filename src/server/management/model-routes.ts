@@ -1,5 +1,3 @@
-import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { shouldInjectApiAuthHeader } from "../../codex/loopback-target";
 import { isExportModelNames, supportsAliasModelNames } from "../../clients/config-export/model-names";
 
@@ -16,92 +14,43 @@ import { isExportModelNames, supportsAliasModelNames } from "../../clients/confi
  * The modalities a declaration may carry. `video` is missing on purpose: the wire carries text
  * and image parts, so advertising it would be a promise no request path can keep.
  */
-import { readDefaultReasoningEffort, readInputModalities, readReasoningEfforts, type DeclaredInputModality } from "./model-field-readers";
 import { handleModelSettingsRoute } from "./model-settings-route";
+import { handleCustomModelRoutes } from "./custom-model-routes";
 import type { CatalogModel } from "../../codex/catalog";
 import { configuredProviderRoster } from "../../codex/catalog/provider-models";
 import { isPassiveRead } from "../../lib/passive-read";
-import { accountBoundNativeOpenAiSlugsBySelector, catalogModelSlug, configuredNativeAliasSlugs, disabledNativeSlugs, invalidateCodexModelsCache, nativeModelRows, shouldIncludeAccountBoundNativeOpenAi, uniqueCatalogModelsForPublicList } from "../../codex/catalog";
+import { accountBoundNativeOpenAiSlugsBySelector, configuredNativeAliasSlugs, disabledNativeSlugs, nativeModelRows, shouldIncludeAccountBoundNativeOpenAi } from "../../codex/catalog";
 import { CatalogGatherBusyError } from "../../codex/catalog/provider-fetch";
 import { clearModelCache, getProviderLiveModelCount, getStaleCached } from "../../codex/model-cache";
 import { antigravityFamilyDisabled, projectAntigravitySelectedModels } from "../../providers/antigravity-effort-families";
 import { NATIVE_OPENAI_MODELS } from "../../codex/catalog/native-models";
 
 import {
-  DEFAULT_SUBAGENT_MODELS,
-  codexAutoStartEnabled,
   hasOwnProvider,
   isValidProviderName,
   modelDisplayNamesConfigError,
-  multiAgentGuidanceEnabled,
-  providerBaseUrlConfigError,
-  providerHeadersConfigError,
   providerModelCostsConfigError,
   sanitizeModelCostsForDisplay,
   saveConfigPreservingClaudeCode,
 } from "../../config";
-import {
-  clearLoginState,
-  getLoginStatus,
-  isPublicOAuthProvider,
-  listOAuthProviders,
-  startLoginFlow,
-  submitManualLoginCode,
-  upsertOAuthProvider,
-} from "../../oauth";
-import { removeCredential } from "../../oauth/store";
-import { providerDestinationResolvedError } from "../../lib/destination-policy";
 import { redactSecretString } from "../../lib/redact";
 import { withModelCostRowReplacement, withPriceMultiplierReplacement } from "../../config/live-reconcile";
-import { enrichProviderFromCatalog, listKeyLoginProviders } from "../../oauth/key-providers";
-import { deriveProviderPresets } from "../../providers/derive";
-import { providerCodexAccountMode } from "../../providers/registry";
-import { encodedModelIdCollides, routedSlug, slugEquals, slugEquivalenceKey } from "../../providers/slug-codec";
+import { routedSlug, slugEquals, slugEquivalenceKey } from "../../providers/slug-codec";
 import { knownModelIdsForProvider } from "../../router";
 import { effectiveModelAliases, MODEL_ALIAS_PATTERN, templateAliasPlan } from "../../providers/default-aliases";
 import { aliasTemplateError } from "../../providers/alias-template";
 import { isValidModelDiscoveryModelId } from "../../providers/model-discovery-limits";
-import { commitProviderPatch } from "./provider-patch-transaction";
-import { pruneModelCapabilityProbes } from "../../config/provider-validation";
 import { ConfigWritePublishedError } from "../../config/persist-unlocked";
 import { priceMultiplierConfigError } from "../../config/schema/leaf-validators";
 import { refreshPriceCatalogs, triggerPriceCatalogRefresh } from "../../usage/price-catalog";
-import type { CatalogDisposition } from "../../codex/convergence-types";
 import { comboPublicModelId } from "../../combos/types";
 import { COMBO_NAMESPACE, comboDisabledModelSelectors, comboModelId, preservesPhysicalComboProvider } from "../../combos";
-import { clearProviderQuotaCache, fetchProviderQuotaReports } from "../../providers/quota";
-import { isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
-import { clearThreadAccountMap } from "../../codex/routing";
-import { primeCodexPoolQuotas } from "../../codex/auth-api";
-import { DEFAULT_PROVIDER_CONTEXT_CAP, globalContextCapValue, providerContextCap, providerContextCaps, setAllProviderContextCaps, setGlobalContextCapValue, setProviderContextCap } from "../../providers/context-cap";
-import { resolveCodexHomeDir } from "../../codex/home";
-import { readUsageEntries } from "../../usage/log";
-import { getUsageDebugLogEntries } from "../../usage/debug";
-import { parseRange, parseUsageSurface, summarizeUsage } from "../../usage/summary";
-import { stripCodexRuntimeProviderFields } from "../../codex/auth-context";
-import { getProviderRegistryEntry } from "../../providers/registry";
-import { getDebugLogEntries } from "../../lib/debug-log-buffer";
-import { canonicalizeReasoningEfforts, isDeclaredReasoningEffort } from "../../reasoning-effort";
-import { getInjectionDebugLogEntries } from "../../lib/injection-debug-log";
-import {
-  clearDebugSettings,
-  clearDebugSetting,
-  getDebugSettings,
-  setDebugSettings,
-  type DebugFlag,
-} from "../../lib/debug-settings";
-import type { ModelCapabilities, OcxClaudeCodeConfig, OcxConfig, OcxCustomModel, OcxProviderConfig, ProviderCostOverlay } from "../../types";
-import { drainAndShutdown } from "../lifecycle";
-import { filterRequestLogs, getRequestLogEntries, type RequestLogEntry } from "../request-log";
-import { estimateComboCost, estimateRequestCost, normalizeCostTokens, tokensPerSecond } from "../../usage/cost";
-import type { PersistedUsageAttempt } from "../../usage/log";
-import { isAllowedRequestOrigin, jsonResponse, providerManagementConfigError, publicProviderBaseUrl, safeConfigDTO, corsHeaders } from "../auth-cors";
-import { applySystemEnvToggle } from "../system-env";
+import type { OcxConfig, ProviderCostOverlay } from "../../types";
+import { jsonResponse, corsHeaders } from "../auth-cors";
 import { ClientPathError } from "../../clients/client-path";
 import {
   EXPORT_CLIENTS,
   EXPORT_CLIENT_IDS,
-  OPENCODE_PROVIDER_ID,
   buildClientConfigText,
   isExportClientId,
   opencodeProxyBaseUrl,
@@ -109,14 +58,11 @@ import {
 import type {
   ExportClientId,
   ExportModel,
-  OpencodeGeneratedConfig,
-  PiGeneratedConfig,
 } from "../../clients/config-export";
 
-import { isPlainRecord, parseDebugLogQuery, tokPerSecondResult, unavailableCostReason, costResult, requestLogDto, stripRegistryOnlyStaticHeaders, fetchAllModels } from "./shared";
-import type { MetricUnavailableReason, TokPerSecondResult, CostEstimateReason, CostResult, MetricSource } from "./shared";
+import { isPlainRecord, fetchAllModels } from "./shared";
 import { managementInferencePort, type ManagementContext } from "./context";
-import { effectiveModelReasoningEfforts, inheritedModelReasoningEfforts, listManagementModelRows, loadExportModels, previewExportSnapshot, refreshProviderDiscovery } from "./model-rows";
+import { listManagementModelRows, loadExportModels, previewExportSnapshot, refreshProviderDiscovery } from "./model-rows";
 import { initialModelSelectionPending } from "../../providers/initial-model-selection";
 import { readManagementJsonBody, rethrowManagementBodyTooLarge } from "./body";
 import {
@@ -848,146 +794,22 @@ export async function handleModelRoutes(ctx: ManagementContext): Promise<Respons
     return jsonResponse({ ok: true, scope, provider, enabled: body.enabled, disabled, ...await convergeVisibleCatalogs() });
   }
 
-  if (url.pathname === "/api/custom-models" && req.method === "GET") {
-    return jsonResponse(config.customModels ?? []);
+  {
+    const customModels = await handleCustomModelRoutes(ctx);
+    if (customModels) return customModels;
   }
+
 
   {
     const settingsRoute = await handleModelSettingsRoute(ctx);
     if (settingsRoute) return settingsRoute;
   }
 
-  if (url.pathname === "/api/custom-models" && req.method === "POST") {
-    let parsedBody: unknown;
-    try { parsedBody = await readManagementJsonBody(req); } catch (error) { rethrowManagementBodyTooLarge(error); return jsonResponse({ error: "invalid JSON body" }, 400); }
-    if (!isPlainRecord(parsedBody)) return jsonResponse({ error: "invalid JSON body" }, 400);
-    const body = parsedBody;
-    const provider = typeof body.provider === "string" ? body.provider.trim() : "";
-    const modelId = typeof body.modelId === "string" ? body.modelId.trim() : "";
-    if (!provider || !modelId) return jsonResponse({ error: "provider and modelId are required" }, 400);
-    if (!isValidProviderName(provider)) return jsonResponse({ error: "invalid provider name" }, 400);
-    if (!hasOwnProvider(config.providers, provider)) return jsonResponse({ error: "provider not configured" }, 404);
-    const displayName = typeof body.displayName === "string" && body.displayName.trim() ? body.displayName.trim() : undefined;
-    if (displayName?.includes("/")) return jsonResponse({ error: "displayName must not contain /" }, 400);
-    const contextWindow = typeof body.contextWindow === "number" && body.contextWindow > 0 ? Math.floor(body.contextWindow) : undefined;
-    const modalities = readInputModalities(body.inputModalities);
-    if (modalities.error) return jsonResponse({ error: modalities.error }, 400);
-    const inputModalities = modalities.values;
-    const reasoning = readReasoningEfforts(body.reasoningEfforts);
-    if (reasoning.error) return jsonResponse({ error: reasoning.error }, 400);
-    const defaultEffort = readDefaultReasoningEffort(body.defaultReasoningEffort, reasoning.values);
-    if (defaultEffort.error) return jsonResponse({ error: defaultEffort.error }, 400);
-    const existing = config.customModels ?? [];
-    const newSlug = routedSlug(provider, modelId);
-    if (existing.some(cm => routedSlug(cm.provider, cm.modelId) === newSlug)) {
-      return jsonResponse({ error: "duplicate model" }, 409);
-    }
-    const known = knownModelIdsForProvider(provider, config.providers[provider], config);
-    if (encodedModelIdCollides(modelId, known)) {
-      return jsonResponse({ error: "ambiguous model id" }, 409);
-    }
-    const entry: OcxCustomModel = {
-      id: randomUUID(),
-      provider,
-      modelId,
-      ...(displayName ? { displayName } : {}),
-      ...(contextWindow ? { contextWindow } : {}),
-      ...(inputModalities && inputModalities.length > 0 ? { inputModalities } : {}),
-      ...(reasoning.values !== undefined ? { reasoningEfforts: reasoning.values } : {}),
-      ...(defaultEffort.value ? { defaultReasoningEffort: defaultEffort.value } : {}),
-      addedAt: new Date().toISOString(),
-    };
-    config.customModels = [...existing, entry];
-    persistConfig(config);
-    const catalogRefresh = await convergeCodexCatalog();
-    return jsonResponse({ ...entry, catalogRefresh }, 201);
-  }
 
-  const customPutMatch = url.pathname.match(/^\/api\/custom-models\/([^/]+)$/);
-  if (customPutMatch && req.method === "PUT") {
-    let id: string;
-    try { id = decodeURIComponent(customPutMatch[1]); } catch { return jsonResponse({ error: "invalid id encoding" }, 400); }
-    let parsedBody: unknown;
-    try { parsedBody = await readManagementJsonBody(req); } catch (error) { rethrowManagementBodyTooLarge(error); return jsonResponse({ error: "invalid JSON body" }, 400); }
-    if (!isPlainRecord(parsedBody)) return jsonResponse({ error: "invalid JSON body" }, 400);
-    const body = parsedBody;
-    const list = config.customModels ?? [];
-    const idx = list.findIndex(cm => cm.id === id);
-    if (idx === -1) return jsonResponse({ error: "not found" }, 404);
-    const cm = { ...list[idx] };
-    if (typeof body.modelId === "string" && body.modelId.trim()) {
-      cm.modelId = body.modelId.trim();
-    }
-    if (body.displayName !== undefined) {
-      const dn = typeof body.displayName === "string" ? body.displayName.trim() : "";
-      if (dn.includes("/")) return jsonResponse({ error: "displayName must not contain /" }, 400);
-      cm.displayName = dn || undefined;
-    }
-    if (body.contextWindow !== undefined) {
-      cm.contextWindow = typeof body.contextWindow === "number" && body.contextWindow > 0 ? Math.floor(body.contextWindow) : undefined;
-    }
-    if (body.inputModalities !== undefined) {
-      const edited = readInputModalities(body.inputModalities);
-      if (edited.error) return jsonResponse({ error: edited.error }, 400);
-      cm.inputModalities = edited.values && edited.values.length > 0 ? edited.values : undefined;
-    }
-    // `null` clears the stored ladder back to "inherit from the provider row"; `[]` stays
-    // stored as an explicit "no reasoning" override. The default effort rides along and is
-    // validated against the ladder the row ends up with.
-    if (body.reasoningEfforts !== undefined) {
-      if (body.reasoningEfforts === null) {
-        cm.reasoningEfforts = undefined;
-      } else {
-        const edited = readReasoningEfforts(body.reasoningEfforts);
-        if (edited.error) return jsonResponse({ error: edited.error }, 400);
-        cm.reasoningEfforts = edited.values;
-      }
-    }
-    if (body.defaultReasoningEffort !== undefined) {
-      const edited = readDefaultReasoningEffort(body.defaultReasoningEffort, cm.reasoningEfforts);
-      if (edited.error) return jsonResponse({ error: edited.error }, 400);
-      cm.defaultReasoningEffort = edited.value;
-    }
-    // Mirror of the POST invariant: a default only survives as a member of the final ladder.
-    // Without this, a ladder shrink/clear on a row that was created with a default leaves a
-    // stale default that re-applies itself onto the inherited ladder in the generated catalog
-    // (the GUI toggle-off path sends only reasoningEfforts, never the default).
-    if (cm.defaultReasoningEffort !== undefined) {
-      const ladder = cm.reasoningEfforts;
-      if (!ladder || ladder.length === 0 || !ladder.includes(cm.defaultReasoningEffort)) {
-        cm.defaultReasoningEffort = undefined;
-      }
-    }
-    const updatedSlug = routedSlug(cm.provider, cm.modelId);
-    if (list.some((other, i) => i !== idx && routedSlug(other.provider, other.modelId) === updatedSlug)) {
-      return jsonResponse({ error: "duplicate model" }, 409);
-    }
-    const known = knownModelIdsForProvider(cm.provider, config.providers[cm.provider], {
-      customModels: list.filter((_, i) => i !== idx),
-    });
-    if (encodedModelIdCollides(cm.modelId, known)) {
-      return jsonResponse({ error: "ambiguous model id" }, 409);
-    }
-    list[idx] = cm;
-    config.customModels = list;
-    persistConfig(config);
-    const catalogRefresh = await convergeCodexCatalog();
-    return jsonResponse({ ...cm, catalogRefresh });
-  }
 
-  const customDelMatch = url.pathname.match(/^\/api\/custom-models\/([^/]+)$/);
-  if (customDelMatch && req.method === "DELETE") {
-    let id: string;
-    try { id = decodeURIComponent(customDelMatch[1]); } catch { return jsonResponse({ error: "invalid id encoding" }, 400); }
-    const list = config.customModels ?? [];
-    const idx = list.findIndex(cm => cm.id === id);
-    if (idx === -1) return jsonResponse({ error: "not found" }, 404);
-    list.splice(idx, 1);
-    config.customModels = list.length > 0 ? list : undefined;
-    persistConfig(config);
-    const catalogRefresh = await convergeCodexCatalog();
-    return jsonResponse({ ok: true, catalogRefresh });
-  }
+
+
+
 
   // Per-provider catalog allowlist (issue #52): when a provider has a non-empty selectedModels list,
   // only those ids ship to Codex's catalog / /v1/models. GET returns the CURRENT selection plus the
