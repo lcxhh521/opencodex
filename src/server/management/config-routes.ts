@@ -1,4 +1,5 @@
 import { handleUpdateManagementRoutes } from "./update-management-routes";
+import { handleHostMaintenanceRoutes } from "./host-maintenance-routes";
 import { readConfigForAdmittedMutation } from "../../config/persisted-mutation";
 import { getConfigDir as configRoot, withConfigDirHardeningSettled as settleConfigRoot } from "../../config/paths";
 import { WindowsSecretAclSettleTimeoutError } from "../../lib/windows-secret-acl";
@@ -17,9 +18,6 @@ import { providerHasStoredApiKey } from "../../providers/api-keys";
 import { OcxConfig } from "../../types";
 import { jsonResponse, safeConfigDTO } from "../auth-cors";
 import { withProviderCatalogCapabilityDTO } from "./provider-capability-config";
-import { getCachedStartupHealth, invalidateStartupHealthCache } from "../startup-health-cache";
-import { runWindowsTrayAction } from "../windows-tray-control";
-import { runStartupInstallAction, type StartupInstallAction } from "../startup-action-control";
 import { fetchAllModels } from "./shared";
 import { ManagementContext } from "./context";
 import { readManagementJsonBody, rethrowManagementBodyTooLarge } from "./body";
@@ -204,7 +202,6 @@ export async function handleConfigRoutes(ctx: ManagementContext): Promise<Respon
 
 async function handleConfigRoutesImpl(ctx: ManagementContext): Promise<Response | null> {
   const { req, url, config, deps, convergeCodexCatalog } = ctx;
-  const readStartupHealth = deps.getCachedStartupHealth ?? getCachedStartupHealth;
   if (url.pathname === "/api/config" && req.method === "GET") {
     const dto = safeConfigDTO(config) as { providers: Record<string, Record<string, unknown>> };
     for (const [name, provider] of Object.entries(config.providers)) {
@@ -223,52 +220,10 @@ async function handleConfigRoutesImpl(ctx: ManagementContext): Promise<Response 
   }
 
 
-  if (url.pathname === "/api/startup-health" && req.method === "GET") {
-    return jsonResponse(await readStartupHealth(config));
-  }
-
-  if (url.pathname === "/api/startup-action" && req.method === "POST") {
-    let body: { action?: unknown; repair?: unknown };
-    try { body = await readManagementJsonBody(req); } catch (error) { rethrowManagementBodyTooLarge(error); return jsonResponse({ error: "invalid JSON body" }, 400); }
-    if (!body || !["install-service", "install-shim"].includes(String(body.action))) {
-      return jsonResponse({ error: "action must be install-service or install-shim" }, 400);
-    }
-    if (body.repair !== undefined && typeof body.repair !== "boolean") {
-      return jsonResponse({ error: "repair must be a boolean when provided" }, 400);
-    }
-    try {
-      const action = body.action as StartupInstallAction;
-      const repair = body.repair === true;
-      const result = await (deps.runStartupInstallAction ?? runStartupInstallAction)(action, { repair });
-      invalidateStartupHealthCache();
-      return jsonResponse({ ok: true, action, repair, message: result.message });
-    } catch (error) {
-      return jsonResponse({ error: error instanceof Error ? error.message : String(error) }, 500);
-    }
-  }
-
-  if (url.pathname === "/api/windows-tray" && req.method === "GET") {
-    if (process.platform !== "win32") return jsonResponse({ supported: false, installed: false, running: false, stale: false, summary: `unsupported on ${process.platform}` });
-    try {
-      return jsonResponse(await runWindowsTrayAction("status"));
-    } catch (error) {
-      return jsonResponse({ error: error instanceof Error ? error.message : String(error) }, 500);
-    }
-  }
-
-  if (url.pathname === "/api/windows-tray" && req.method === "POST") {
-    let body: { action?: unknown };
-    try { body = await readManagementJsonBody(req); } catch (error) { rethrowManagementBodyTooLarge(error); return jsonResponse({ error: "invalid JSON body" }, 400); }
-    if (!body || !["install", "start", "stop", "uninstall"].includes(String(body.action))) {
-      return jsonResponse({ error: "action must be install, start, stop, or uninstall" }, 400);
-    }
-    if (process.platform !== "win32") return jsonResponse({ error: "Windows tray is only supported on Windows" }, 400);
-    try {
-      const status = await runWindowsTrayAction(body.action as "install" | "start" | "stop" | "uninstall");
-      return jsonResponse({ ok: true, status });
-    } catch (error) {
-      return jsonResponse({ error: error instanceof Error ? error.message : String(error) }, 500);
-    }
+  if (url.pathname === "/api/startup-health"
+    || url.pathname === "/api/startup-action"
+    || url.pathname === "/api/windows-tray") {
+    return handleHostMaintenanceRoutes(ctx);
   }
 
   if (url.pathname === "/api/settings" && req.method === "PUT") {
