@@ -119,7 +119,7 @@ function preflightDisconnectCatalog(connection: OcxClientConnectionConfig, keepC
     && !catalogIsRecordedPrior(connection, snapshot)) throw new Error("client_catalog_ownership_changed");
 }
 
-function catalogAfterState(): NonNullable<DesktopDisconnectReceipt["catalogAfter"]> {
+export function catalogAfterState(): NonNullable<DesktopDisconnectReceipt["catalogAfter"]> {
   const snapshot = catalogSnapshot();
   return snapshot.kind === "absent" ? { kind: "absent" } : { kind: "file", fingerprint: snapshot.fingerprint };
 }

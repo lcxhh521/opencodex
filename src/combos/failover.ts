@@ -8,6 +8,7 @@ import {
 } from "./retry-after-delay";
 import { registerOptionalShutdownHook } from "../lib/optional-shutdown-hooks";
 import { generationAlreadyReconciled, generationWriterMayCommit } from "../lib/generation-fence";
+export { isOpenRouterWeightExceedsBudget, isStructuredExhaustionIdentity } from "./budget-exhaustion";
 import {
   captureConfigGeneration,
   sweepExpiredOnWrite,
@@ -44,6 +45,7 @@ export {
   codexAccountModelRefusalHardStopCode,
   codexAccountModelRefusal,
   comboFailureDecision,
+  rootCodeStatesVerdict,
 } from "./failure-verdict";
 export type {
   CodexAccountModelRefusal,

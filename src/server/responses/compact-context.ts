@@ -11,6 +11,7 @@ import { capturePoolQuotaWriter, TokenRefreshError, forceRefreshCodexPoolToken }
 import { formatErrorResponse } from "../../bridge";
 import { resolveProviderApiKey } from "../../providers/key-store";
 import { FORWARD_HEADERS } from "../../adapters/openai-responses";
+import { resolveProviderHeaders } from "../../providers/provider-header-resolve";
 import type { CodexAccountMode, OcxConfig, OcxProviderConfig } from "../../types";
 import {
   applyCodexAuthContextToProvider,
@@ -37,6 +38,21 @@ import { poolCredentialRefreshIncompleteResponse } from "./core";
 import { mapCodexAuthContextErrorToResponse, nativeMainRefreshFailureResponse } from "./codex-auth-error";
 
 import type { HandleResponsesCompactOptions } from "./compact";
+
+const SELECTION_OWNED_HEADERS = new Set(FORWARD_HEADERS.map(name => name.toLowerCase()));
+const CREDENTIAL_IDENTITY_HEADERS = new Set(["authorization", "chatgpt-account-id"]);
+
+/** Configured compact headers that the Codex selection does not already own. */
+export function applyConfiguredCompactHeaders(
+  headers: Headers,
+  provider: Pick<OcxProviderConfig, "headers">,
+  selectionOwned = true,
+): void {
+  for (const [name, value] of Object.entries(resolveProviderHeaders(provider.headers))) {
+    const owned = selectionOwned ? SELECTION_OWNED_HEADERS : CREDENTIAL_IDENTITY_HEADERS;
+    if (!owned.has(name.toLowerCase())) headers.set(name, value);
+  }
+}
 
 export async function refreshNativeMainCompactContext(args: {
   req: Request;
@@ -76,6 +92,7 @@ export async function refreshNativeMainCompactContext(args: {
       codexAccountMode,
     );
     const headers = new Headers({ "content-type": "application/json" });
+    applyConfiguredCompactHeaders(headers, refreshedProvider);
     const selected = await materializeCodexUpstreamAuthAsync(req.headers, refreshedAuthCtx, {
       admission: args.admission,
       config,
@@ -171,6 +188,7 @@ export async function refreshPoolCompactContext(args: {
       codexAccountMode,
     );
     const headers = new Headers({ "content-type": "application/json" });
+    applyConfiguredCompactHeaders(headers, refreshedProvider);
     const selected = await materializeCodexUpstreamAuthAsync(req.headers, refreshedAuthCtx, {
       admission: args.admission,
       config,
@@ -256,6 +274,7 @@ export async function resolveAlternateCompactContext(args: {
     if (authCtx.accountId === excludeAccountId) return null;
     const provider = applyCodexAuthContextToProvider(route.provider, authCtx, route.codexAccountMode);
     const headers = new Headers({ "content-type": "application/json" });
+    applyConfiguredCompactHeaders(headers, provider);
     const selected = headersForCodexAuthContext(req.headers, authCtx, config, selectedModelId, args.admission);
     for (const name of FORWARD_HEADERS) {
       const value = selected.get(name);

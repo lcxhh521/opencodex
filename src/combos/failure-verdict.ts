@@ -20,6 +20,7 @@ import { isKiroAccountProfileRefusal } from "../adapters/kiro-refusal";
 import { OLLAMA_LATE_ATTRIBUTION_LIMIT_MESSAGE } from "../adapters/ollama-late-attribution";
 import { M365_RESPONSE_LIMIT_MESSAGES } from "../adapters/m365-copilot/response-limits";
 import { isDefiniteContextOverflow } from "../lib/context-overflow-verdict";
+import { isOpenRouterWeightExceedsBudget } from "./budget-exhaustion";
 
 const QUOTA_LIMIT_CODES = new Set([
   "1308",
@@ -63,8 +64,8 @@ export function normalizedFailureCode(code?: string | number | null): string {
 }
 
 /** Parse one bounded error body or single SSE data frame into its root record. */
-function parseErrorEnvelope(message: string): Record<string, unknown> | undefined {
-  if (message.length > 16_384) return undefined;
+function parseErrorEnvelope(message: string, maxLength = 16_384): Record<string, unknown> | undefined {
+  if (message.length > maxLength) return undefined;
   let text = message.trim();
   const proxyPrefix = /^Provider error \d{3}: /.exec(text);
   if (proxyPrefix) text = text.slice(proxyPrefix[0].length).trim();
@@ -126,7 +127,9 @@ export function envelopeRecordCode(record: Record<string, unknown> | undefined):
  * normalizes them. An absent, empty or whitespace-only code is no verdict at all.
  */
 export function upstreamEnvelopeRootCode(message: string): string | undefined {
-  return envelopeRecordCode(parseErrorEnvelope(message));
+  // The failure reader accepts complete bodies up to 65,536 bytes. A root verdict past the
+  // smaller classification limit must not vanish merely because a padding field is long.
+  return envelopeRecordCode(parseErrorEnvelope(message, 65_536));
 }
 
 /** Check whether a parsed error record or raw diagnostic text represents a malformed response_format. */
@@ -194,7 +197,7 @@ const ROOT_VERDICT_CODES = new Set([
 ]);
 
 /** A root code that is itself a hard stop or terminal request verdict; blank means "no verdict". */
-function rootCodeStatesVerdict(code: string): boolean {
+export function rootCodeStatesVerdict(code: string): boolean {
   const normalized = normalizedFailureCode(code);
   return ROOT_VERDICT_CODES.has(normalized)
     || isTerminalRefusalCode(normalized)
@@ -467,10 +470,11 @@ const BILLING_EXHAUSTION_CODES = new Set([
 ]);
 
 /** Use structured budget evidence or a recognized quota refusal, never a bare 429. */
-export function isConfirmedComboExhaustion(status: number, message: string, code?: string, type?: string): boolean {
+export function isConfirmedComboExhaustion(status: number, message: string, code?: string, type?: string, options?: { allowOpenRouterBudget?: boolean }): boolean {
   if (isAnthropicBillingFailure(status, message, code ?? type) || isAnthropicExtraUsageFailure(status, message, code ?? type)) return true;
   const identity = code ?? type;
   const normalized = normalizedFailureCode(identity);
+  if (options?.allowOpenRouterBudget !== false && isOpenRouterWeightExceedsBudget(status, message, identity)) return true;
   // A structured exhaustion code is authoritative on a request, quota or upstream failure status.
   const structuredStatus = status === 400 || status === 402 || status === 422 || status === 429 || (status >= 500 && status < 600);
   if (structuredStatus && (hasAccountExhaustionCode(identity) || BILLING_EXHAUSTION_CODES.has(normalized))) return true;
@@ -1219,6 +1223,10 @@ export function comboFailureCooldownScope(
     undeclaredToolCallRefusal?: boolean;
     /** Whole-body moderation verdict from a reader that saw the complete bounded body. */
     providerModerationRefusal?: boolean;
+    /** Whole-body OpenRouter request-budget verdict from a reader that saw the complete bounded body. */
+    openRouterWeightExceedsBudget?: boolean;
+    /** The caller judged the budget verdict from the canonical message, so serialized JSON fields must not reopen it. */
+    budgetVerdictAuthoritative?: boolean;
   },
 ): ComboFailureCooldownScope {
   const rawCode = typeof options?.code === "number" ? String(options.code) : options?.code;
@@ -1232,6 +1240,8 @@ export function comboFailureCooldownScope(
     status === 413
     || REQUEST_SHAPE_FAILURE_CODES.has(code)
     || isRequestLocalFreePromptCap(status, message, rawCode)
+    || (options?.budgetVerdictAuthoritative !== true && isOpenRouterWeightExceedsBudget(status, message, rawCode))
+    || options?.openRouterWeightExceedsBudget === true
     || isProviderTargetContextOverflow(status, message, rawCode)
     || isDefiniteContextOverflow(status, message)
     || isRequestLocalTargetIncompatibility(status, message, rawCode)
