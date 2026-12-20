@@ -41,6 +41,7 @@ import {
   upsertOAuthProvider,
 } from "../../oauth";
 import { commitProviderPatch } from "./provider-patch-transaction";
+import { applyProviderPatchFields } from "./provider-patch-fields";
 import { applyProviderPinFields } from "./provider-pin-fields";
 import { releaseRemovedProviderCredentials } from "./provider-credential-release";
 import { captureModelsOAuthTarget, mayResolveModelsOAuth, modelsOAuthTargetMatches } from "../../oauth/model-discovery-auth";
@@ -340,6 +341,7 @@ function adoptProviderEditorCandidate(live: OcxConfig, persisted: OcxConfig): vo
  * so a concurrent PATCH cannot be erased by a save of a stale snapshot. Only synchronous
  * checks live here; the async destination probe stays in the route.
  */
+<<<<<<< HEAD
 function applyProviderPatchFields(
   name: string,
   provider: OcxProviderConfig,
@@ -835,6 +837,8 @@ function applyProviderPatchFields(
 }
 
 /** Validate the canonical OpenAI soft-budget overlay against a fresh registry seed. */
+=======
+>>>>>>> 0e23d27404
 function canonicalOpenAiBudgetPatchError(
   provider: OcxProviderConfig,
   rawBody: Record<string, unknown>,
