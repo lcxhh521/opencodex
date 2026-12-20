@@ -27,6 +27,8 @@ import type { ManagementContext } from "./context";
 import { handleCodexPromptRepairRoute } from "./codex-prompt-repair-route";
 import { handleCodexPromptBaseImportRoute } from "./codex-prompt-base-import-route";
 import { handleCodexPromptWriteRoutes } from "./codex-prompt-write-routes";
+import { MAX_COMPOSED_BYTES, revisionOf, validateLayers } from "./codex-prompt-validate";
+export { revisionOf, validateLayers };
 import {
   LAYER_INVENTORY,
   MAX_BASE_VARIANTS,
@@ -57,12 +59,9 @@ import {
 const EXTENSION_LAYERS_ENUMERABLE = false;
 
 /** Route policy, not a Codex limit: Codex validates nothing beyond readable-and-non-empty. */
-const MAX_LAYERS = 32;
 export const MAX_TITLE_CHARS = 80;
 export const MAX_BODY_BYTES = 64 * 1024;
-const MAX_COMPOSED_BYTES = 128 * 1024;
 
-const LAYER_ID = /^[a-z0-9]{6}$/;
 
 /**
  * Every WriteError gets a status. This is a Record, not a switch with a default:
@@ -168,70 +167,6 @@ export function settle(ctx: ManagementContext, result: WriteResult): Response {
   return result.ok ? ok(ctx, result.changed, result.snapshot) : failWrite(ctx, result);
 }
 
-type ValidationError = { code: string; message: string; extra?: Record<string, unknown> };
-
-/**
- * Request validation, entirely before any file access. WP1 validates characters
- * and normalizes; shape and size policy is the route's, and the GUI's identical
- * client-side rules are courtesy — this is the boundary.
- */
-export function validateLayers(raw: unknown): { layers: CustomLayer[] } | { error: ValidationError } {
-  if (!Array.isArray(raw)) return { error: { code: "invalid_body", message: "layers must be an array" } };
-  if (raw.length > MAX_LAYERS) {
-    return { error: { code: "too_many_layers", message: `at most ${MAX_LAYERS} layers` } };
-  }
-  const seen = new Set<string>();
-  const layers: CustomLayer[] = [];
-  for (const entry of raw) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-      return { error: { code: "invalid_body", message: "each layer must be an object" } };
-    }
-    const v = entry as Record<string, unknown>;
-    if (typeof v.id !== "string" || !LAYER_ID.test(v.id)) {
-      return { error: { code: "invalid_layer_id", message: "id must be six lowercase alphanumerics" } };
-    }
-    if (seen.has(v.id)) {
-      return { error: { code: "duplicate_layer_id", message: `duplicate id ${v.id}` } };
-    }
-    seen.add(v.id);
-    if (typeof v.title !== "string" || v.title.trim().length === 0
-      || v.title.length > MAX_TITLE_CHARS || /[\r\n]/.test(v.title)) {
-      return { error: { code: "invalid_title", message: "title must be 1-80 characters on a single line" } };
-    }
-    if (typeof v.body !== "string") {
-      return { error: { code: "invalid_body", message: "body must be a string" } };
-    }
-    if (typeof v.enabled !== "boolean") {
-      return { error: { code: "invalid_body", message: "enabled must be a boolean" } };
-    }
-    // Normalize first, then measure and scan: tabs and CRLF are normalized rather
-    // than rejected, so the cap must apply to what would actually be stored.
-    const body = normalizeBody(v.body);
-    if (utf8Bytes(body) > MAX_BODY_BYTES) {
-      return { error: { code: "body_too_large", message: `layer ${v.id} exceeds ${MAX_BODY_BYTES} bytes` } };
-    }
-    const invalid = findInvalidCharacter(body);
-    if (invalid !== null) {
-      return {
-        error: {
-          code: "invalid_characters",
-          message: `layer ${v.id}: code point ${invalid.position} is a ${invalid.reason}`,
-          extra: { layerId: v.id, position: invalid.position, reason: invalid.reason },
-        },
-      };
-    }
-    layers.push({ id: v.id, title: v.title, body, enabled: v.enabled });
-  }
-  const composed = composeProjection(layers);
-  if (utf8Bytes(composed) > MAX_COMPOSED_BYTES) {
-    return { error: { code: "composed_too_large", message: `composed prompt exceeds ${MAX_COMPOSED_BYTES} bytes` } };
-  }
-  return { layers };
-}
-
-export function revisionOf(body: Record<string, unknown>): string | null {
-  return typeof body.revision === "string" && body.revision.length > 0 ? body.revision : null;
-}
 
 /**
  * Adopt-shaped size policy, applied wherever a config value is imported as a
