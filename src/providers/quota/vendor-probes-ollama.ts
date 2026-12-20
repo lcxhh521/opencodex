@@ -2,6 +2,16 @@
  * Ollama Cloud quota probes.
  *
  * vendor-probes-key.ts re-exports the parsers and still dispatches them.
+ *
+ * `GET https://ollama.com/api/balance` is the live source: it returns the included
+ * (plan) balance plus purchased credits. Legacy plans report rolling 5-hour
+ * `included.session.remaining_percent` and 7-day `included.weekly.remaining_percent`
+ * (remaining shares, so used = 100 - remaining); credit plans report
+ * `included.balance_usd`/`included.allowance_usd` over a `period`.
+ *
+ * `GET https://ollama.com/api/usage` used to carry `limits.{session,weekly,monthly}.usage`
+ * as normalized fractions but now returns only a request-count timeseries, so it is
+ * kept as a fallback for older deployments.
  */
 import { QUOTA_JSON_READ_FAILURE, REQUEST_TIMEOUT_MS, asRecord, normalizePercent, normalizeResetAt, readQuotaJson, toFiniteNumber } from "../quota-wire";
 import { TERMINAL_QUOTA_FAILURE, keyReport, report, type ProviderQuotaProbeResult } from "./report-cache";
@@ -182,24 +192,3 @@ export async function fetchOllamaCloudQuota(provider: string, config: OcxProvide
   }
   return terminalFailure ? TERMINAL_QUOTA_FAILURE : null;
 }
-
-/**
- * Z.AI GLM Coding Plan `GET /api/monitor/usage/quota/limit` — the coding-plan
- * limits arrive as a `limits` array of `TOKENS_LIMIT` (newer plans call the
- * same rows `CREDIT_LIMIT`) and `TIME_LIMIT` rows. `TOKENS_LIMIT`/`CREDIT_LIMIT`
- * rows carry the window length as `unit`/`number`: unit 3 is hours (number 5 →
- * the rolling five-hour window), unit 6 is weeks (number 1 → the weekly
- * window). Every row's `percentage` is the consumed share (falling
- * back to `currentValue`/`usage` when absent) and `nextResetTime` (unix ms)
- * the window reset.
- *
- * `TIME_LIMIT` rows are deliberately ignored (issue #1168). They are the shared
- * monthly MCP *call* allowance for Web Search / Web Reader / Zread — not a
- * model-token budget — and `ProviderQuota.monthlyPercent` is consumed as a
- * model-capacity signal: `headroomOf()` in `src/oauth/account-quota-rank.ts`
- * takes the MAX across every window, so a user who spent their MCP search
- * allowance would be ranked as having no model capacity left, and the dashboard
- * would draw a full monthly bar for a plan whose model tokens are untouched.
- * A payload carrying only `TIME_LIMIT` rows therefore reports no quota at all,
- * which is the honest answer rather than a fabricated one.
- */

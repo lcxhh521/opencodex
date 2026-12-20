@@ -41,6 +41,8 @@ import { fetchZaiQuota, parseZaiQuotaLimits } from './vendor-probes-zai';
 export { fetchZaiQuota, parseZaiQuotaLimits };
 import { fetchMinimaxQuota } from './vendor-probes-minimax';
 export { fetchMinimaxQuota };
+import { fetchMoonshotQuota } from './vendor-probes-moonshot';
+export { fetchMoonshotQuota };
 export async function quotaFetch(providerName: string, config: OcxProviderConfig, url: string, init: RequestInit): Promise<Response> {
   const egress = resolveProviderEgress({ providerName, provider: config, url });
   return configuredOutboundFetch(url, { ...init, ...providerEgressFetchInit(egress) });
@@ -62,7 +64,7 @@ const MISTRAL_BASE_URL = "https://api.mistral.ai";
 const CLINE_BASE_URL = "https://api.cline.bot";
 const ZAI_BASE_URL = "https://api.z.ai";
 export const ZAI_CN_BASE_URL = "https://open.bigmodel.cn";
-const MOONSHOT_BASE_URL = "https://api.moonshot.ai/v1";
+export const MOONSHOT_BASE_URL = "https://api.moonshot.ai/v1";
 const VENICE_BASE_URL = "https://api.venice.ai/api/v1";
 const SYNTHETIC_BASE_URL = "https://api.synthetic.new/v2";
 const DEEPINFRA_BASE_URL = "https://api.deepinfra.com";
@@ -201,7 +203,7 @@ export function isCanonicalMinimaxBaseUrl(baseUrl: string): boolean {
   return normalized === "https://api.minimax.io/v1" || normalized === "https://api.minimaxi.com/v1";
 }
 
-function isCanonicalMoonshotBaseUrl(baseUrl: string): boolean {
+export function isCanonicalMoonshotBaseUrl(baseUrl: string): boolean {
   const normalized = normalizedBaseUrl(baseUrl);
   return normalized === MOONSHOT_BASE_URL || normalized === "https://api.moonshot.cn/v1";
 }
@@ -558,58 +560,6 @@ async function fetchClineQuota(provider: string, config: OcxProviderConfig): Pro
     }
   }
   return windows > 0 ? keyReport(provider, "cline:plan-usage-limits", quota, config, apiKey, quota) : null;
-}
-
-/**
- * Ollama Cloud quota. `GET https://ollama.com/api/balance` is the live source: it
- * returns the included (plan) balance plus purchased credits. Legacy plans report
- * rolling 5-hour `included.session.remaining_percent` and 7-day
- * `included.weekly.remaining_percent` (remaining shares, so used = 100 - remaining);
- * credit plans report `included.balance_usd`/`included.allowance_usd` over a
- * `period`.
- *
- * `GET https://ollama.com/api/usage` used to carry `limits.{session,weekly,monthly}.usage`
- * as normalized fractions but now returns only a request-count timeseries, so it is
- * kept as a fallback for older deployments.
- */
-async function fetchMoonshotQuota(provider: string, config: OcxProviderConfig): Promise<ProviderQuotaProbeResult> {
-  if (!isCanonicalMoonshotBaseUrl(config.baseUrl)) return null;
-  const apiKey = resolveProviderApiKey(config.apiKey)?.trim();
-  if (!apiKey) return null;
-  const host = normalizedBaseUrl(config.baseUrl)?.startsWith("https://api.moonshot.cn") ? "https://api.moonshot.cn/v1" : MOONSHOT_BASE_URL;
-  const response = await quotaFetch(provider, config, `${host}/users/me/balance`, {
-    headers: { Accept: "application/json", Authorization: `Bearer ${apiKey}` },
-    redirect: "error",
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-  if (!response.ok) {
-    return response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429
-      ? TERMINAL_QUOTA_FAILURE
-      : null;
-  }
-  const body = asRecord(await readQuotaJson(response));
-  const data = asRecord(body?.data) ?? body;
-  if (!data) return null;
-  const available = toFiniteNumber(data.available_balance);
-  const voucher = toFiniteNumber(data.voucher_balance);
-  const cash = toFiniteNumber(data.cash_balance);
-  if (available === undefined || available < 0) return null;
-  // Moonshot exposes no per-window quota ceiling, only a balance — report it
-  // as a balance-only window (percent 0) rather than a fabricated utilization.
-  // Currency is host-scoped: China platform (api.moonshot.cn) bills in CNY;
-  // the international platform (api.moonshot.ai) bills in USD. Do not force
-  // either side into the other unit — the number is correct, only the unit
-  // must match the host.
-  const isChinaHost = host.startsWith("https://api.moonshot.cn");
-  const money = (n: number) => isChinaHost ? `¥${n.toFixed(2)}` : `$${n.toFixed(2)}`;
-  const unit = isChinaHost ? "CNY" : "USD";
-  const label = voucher !== undefined && cash !== undefined
-    ? `Balance (${money(available)} ${unit} available, ${money(voucher)} voucher)`
-    : `Balance (${money(available)} ${unit} available)`;
-  return report(provider, "moonshot:balance", {
-    customWindows: [{ label, percent: 0 }],
-    updatedAt: Date.now(),
-  });
 }
 
 /**

@@ -59,9 +59,3 @@ export async function fetchMinimaxQuota(provider: string, config: OcxProviderCon
     updatedAt: Date.now(),
   });
 }
-
-/**
- * Moonshot/Kimi `GET /v1/users/me/balance` — the account's available balance
- * (voucher + cash). Renders a single balance window against the sum of
- * voucher + cash when positive (there is no per-window rate limit to meter).
- */
