@@ -260,7 +260,7 @@ export const MANAGEMENT_ROUTES: readonly ManagementRoute[] = [
   { method: "GET", path: "/api/update/status", module: "server/management/update-management-routes", mutates: false },
   { method: "GET", path: "/api/windows-tray", module: "server/management/host-maintenance-routes", mutates: false },
   { method: "POST", path: "/api/startup-action", module: "server/management/host-maintenance-routes", mutates: true },
-  { method: "POST", path: "/api/sync", module: "server/management/config-routes", mutates: true },
+  { method: "POST", path: "/api/sync", module: "server/management/config-sync-route", mutates: true },
   { method: "POST", path: "/api/update/run", module: "server/management/update-management-routes", mutates: true },
   { method: "POST", path: "/api/windows-tray", module: "server/management/host-maintenance-routes", mutates: true },
   { method: "PUT", path: "/api/config", module: "server/management/config-routes", mutates: true, exempt: { reason: "disabled", why: "Returns 405 by design; provider changes go through POST /api/providers." } },
