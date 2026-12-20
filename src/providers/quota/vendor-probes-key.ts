@@ -19,7 +19,6 @@ import { markDisplayOnlyQuota } from "../quota-types";
 import type { OcxProviderConfig } from "../../types";
 import { volcengineArkPlanForBaseUrl } from "../volcengine-ark-plan";
 import {
-  COMMAND_CODE_BASE_URL,
   COMMAND_CODE_CREDITS_URL,
   COMMAND_CODE_SUBSCRIPTIONS_URL,
   COMMAND_CODE_USAGE_URL,
