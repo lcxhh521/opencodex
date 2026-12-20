@@ -20,6 +20,12 @@ import { isKiroAccountProfileRefusal } from "../adapters/kiro-refusal";
 import { OLLAMA_LATE_ATTRIBUTION_LIMIT_MESSAGE } from "../adapters/ollama-late-attribution";
 import { M365_RESPONSE_LIMIT_MESSAGES } from "../adapters/m365-copilot/response-limits";
 import { isDefiniteContextOverflow } from "../lib/context-overflow-verdict";
+import {
+  BILLING_EXHAUSTION_CODES,
+  hasAccountExhaustionCode,
+  normalizedFailureCode,
+} from "./budget-exhaustion";
+export { normalizedFailureCode };
 import { isOpenRouterWeightExceedsBudget } from "./budget-exhaustion";
 
 const QUOTA_LIMIT_CODES = new Set([
@@ -57,11 +63,6 @@ export function isTransientRequestRateLimit(input: {
 
 export type ComboFailureDecision = "hop" | "stop";
 export type ComboFailureCooldownScope = "none" | "target" | "provider";
-
-export function normalizedFailureCode(code?: string | number | null): string {
-  if (typeof code === "number") return Number.isFinite(code) ? String(code) : "";
-  return code?.trim().toLowerCase().replaceAll("-", "_") ?? "";
-}
 
 /** Parse one bounded error body or single SSE data frame into its root record. */
 function parseErrorEnvelope(message: string, maxLength = 16_384): Record<string, unknown> | undefined {
@@ -399,14 +400,6 @@ function isExactInvalidReasoningEffortRefusal(status: number, message: string, c
  * what to black out, so `isProviderScopedQuotaCap` and the scope/decision paths stay untouched
  * and a Codex 502 still resolves `target` scope and `hop` through `status >= 500`.
  */
-// `1308` is the vendor code for a spent five-hour window and carries no prose of its own when the
-// upstream reports it bare, so it belongs here too. The rest of QUOTA_LIMIT_CODES stays out: those
-// are quota-limit codes whose window length this gateway has no evidence for, and guessing long on
-// them would hold a target that may clear sooner.
-const ACCOUNT_EXHAUSTION_CODES = new Set(["usage_limit_exceeded", "usage_limit_reached", "1308"]);
-// Token-plan windows (Alibaba's DeepSeek/Qwen plans) report "Your token-plan 1-week quota has been
-// exhausted" (#5494). The match is anchored to that phrasing: a looser "quota ... exhausted" would
-// also catch per-minute limits, and this arm outranks the transient rate-limit duration.
 const ACCOUNT_EXHAUSTION_TEXT = /usage limit (?:has been )?reached|token-plan\s+\S+\s+quota has been exhausted|(?:account|weekly|monthly|daily)\s*(?:usage\s+)?quota (?:(?:has been |is )?exhausted|exceeded)/i;
 
 /**
@@ -426,10 +419,7 @@ export function isAccountWindowExhausted(
   code?: string | null,
   status?: number,
 ): boolean {
-  const normalized = normalizedFailureCode(code);
-  if (ACCOUNT_EXHAUSTION_CODES.has(normalized) || normalized === "insufficient_quota") {
-    return true;
-  }
+  if (hasAccountExhaustionCode(code)) return true;
   // On HTTP 400 (Bad Request / parameter validation), prose alone is not authoritative evidence
   // of account quota exhaustion because validation errors may echo user prompts or parameter values
   // quoting "quota exhausted". An authoritative account exhaustion verdict on 400 requires a
@@ -457,17 +447,6 @@ function isProviderScopedQuotaCap(
   return text.includes("err_free_prompt_cap")
     || (text.includes("free tier") && text.includes("single request"));
 }
-
-/** A structured account-window exhaustion code; prose never qualifies (a request can echo it). */
-function hasAccountExhaustionCode(code?: string | null): boolean {
-  const normalized = normalizedFailureCode(code);
-  return ACCOUNT_EXHAUSTION_CODES.has(normalized) || normalized === "insufficient_quota";
-}
-
-const BILLING_EXHAUSTION_CODES = new Set([
-  "credit_balance_exhausted", "credit_balance_too_low", "insufficient_balance", "billing_hard_limit_reached",
-  "organization_spend_limit_exceeded", "project_spend_limit_exceeded", "organization_usage_limit_exceeded",
-]);
 
 /** Use structured budget evidence or a recognized quota refusal, never a bare 429. */
 export function isConfirmedComboExhaustion(status: number, message: string, code?: string, type?: string, options?: { allowOpenRouterBudget?: boolean }): boolean {
