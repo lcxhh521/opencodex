@@ -21,7 +21,7 @@
  *   that route.
  *
  * Both nesting orders occur in real code and neither is inferable from the other:
- * `lab-routes.ts:201` narrows method BEFORE eight path literals, while
+ * `lab-routes.ts:196` narrows method BEFORE eight path literals, while
  * `storage-log-guard-routes.ts:112` opens with the path and puts the method guard INSIDE
  * at :113. A scanner that only looked forward and outward resolved none of the lab reads.
  *
