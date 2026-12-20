@@ -28,24 +28,20 @@ import { runUpdateRestartWithOwnershipLease, type ServiceOwnershipResolution } f
 import { restartServiceManagerAfterUpdate, unsettledManagerRestartFailure, unsupervisedRestartFailure, type ManagerRestartFn } from "./job-supervised-restart";
 import {
   type Channel, type Installer,
-  PKG, STANDALONE_UPDATE_HINT,
+  PKG,
   checkUpdatePackageIntegrity,
   currentVersion,
   defaultUpdateTag,
   detectInstall,
-  detectInstallOwnership,
   latestVersion,
-  miseUpdateCommand,
   updateCommand,
   updateCommandStr,
   resolveCurrentPnpmGlobalOwner,
   resolvePnpmActiveLauncher,
 } from "./index";
-import type { UpdateCheckDeps, UpdateCheckResult } from "./check-types";
-import { managedReleaseDirectory } from "./managed-release";
+import type { UpdateCheckResult } from "./check-types";
 export type { UpdateCheckDeps, UpdateCheckResult } from "./check-types";
 import type { PnpmGlobalOwner } from "./pnpm-global-install.mjs";
-import { isNewer } from "./notify";
 import { isRealBunBinary } from "../lib/bun-binary-validator.mjs";
 import { planWindowsTrayUpdate } from "./tray-update-plan.mjs";
 import { DASHBOARD_STOP_ARG, dashboardStopFailureMessage, dashboardTimeoutFailureMessage, GUI_UPDATE_FAILURE_NEXT_STEP, readDashboardProxyDown, readDashboardProxyRestored, readDashboardStopReason } from "./update-failure-guidance.mjs";
@@ -63,11 +59,11 @@ import type { UpdateMutationAuthorizer } from "./mutation-guard.mjs";
 import { spawnBindProbe, strictBindProbeScript } from "./bind-probe";
 import { withoutUpdateTeardownHandover, withUpdateTeardownHandover } from "./teardown-handover";
 import type { WorkerLaunchContext } from "./worker-launch";
-import { debPackageOwning, debUpdateHint } from "./deb-ownership";
-
-import { RELEASE_NOTES_URL, sanitizePersistedUpdateJob, withheldSummary } from "./job-text";
+import { sanitizePersistedUpdateJob, withheldSummary } from "./job-text";
 import { summarizeCommandOutput } from "./job-command-summary";
 export { summarizeCommandOutput };
+import { checkForUpdate } from "./job-check";
+export { checkForUpdate };
 const UPDATE_JOB_FILENAME = "update-job.json";
 export const UPDATE_TIMEOUT_MS = 480_000; // in launcher order: 75 s stop, 180 s install, 10 s tree join, one 150 s repair, 60 s status read (#9273)
 const RESTART_TIMEOUT_MS = 60_000;
@@ -123,16 +119,6 @@ export interface StartUpdateJobDeps {
   isProcessAliveFn: (pid: number) => boolean;
   nowMs: () => number;
 }
-
-const defaultCheckDeps: UpdateCheckDeps = {
-  currentVersion,
-  detectInstall,
-  detectInstallOwnership,
-  latestVersion,
-  managedReleaseDirectory,
-  miseUpdateCommand,
-  debPackage: () => debPackageOwning(process.execPath),
-};
 
 function nodeBin(): string {
   return process.platform === "win32" ? "node.exe" : "node";
@@ -214,7 +200,7 @@ function formatCommand(bin: string, args: string[]): string {
   return `${bin} ${args.join(" ")}`;
 }
 
-function manualSourceCommand(): string {
+export function manualSourceCommand(): string {
   return "git pull && bun install && bun run build:gui";
 }
 
@@ -331,50 +317,6 @@ export function restartCommand(
   const bin = process.execPath;
   const args = svcArgs;
   return { mode, bin, args, display: formatCommand(bin, args) };
-}
-
-export function checkForUpdate(
-  requestedChannel?: Channel,
-  deps: UpdateCheckDeps = defaultCheckDeps,
-): UpdateCheckResult {
-  const current = deps.currentVersion();
-  const ownership = deps.detectInstallOwnership?.();
-  const installer = ownership?.installer ?? deps.detectInstall();
-  const channel = requestedChannel ?? normalizeUpdateChannel(null, current);
-  const managedRelease = installer === "source" && deps.managedReleaseDirectory?.() === true;
-  const latest = (installer === "source" && !managedRelease) || installer === "standalone" ? null : deps.latestVersion(channel);
-  const updateAvailable = !!latest && isNewer(latest, current, channel);
-  let reason: string | undefined;
-  const debPackage = installer === "standalone" ? deps.debPackage?.() ?? null : null;
-  let command = installer === "standalone" ? (debPackage ? debUpdateHint(debPackage) : STANDALONE_UPDATE_HINT) : managedRelease ? "" : installer === "source"
-    ? manualSourceCommand()
-    : installer === "mise"
-      ? (ownership && deps.miseUpdateCommand?.(ownership)) ?? ""
-      : updateExecutionCommand(installer, channel).display;
-
-  if (managedRelease) {
-    reason = latest ? "managed_release" : "latest_unavailable";
-  } else if (installer === "source" || installer === "standalone") {
-    reason = installer === "source" ? "source_checkout" : "standalone_install";
-  } else if (installer === "mise") {
-    reason = command ? "externally_managed" : "external_ownership_invalid";
-  } else if (!latest) {
-    reason = "latest_unavailable";
-  } else if (!updateAvailable) {
-    reason = "already_latest";
-  }
-
-  return {
-    currentVersion: current,
-    latestVersion: latest,
-    channel,
-    installer,
-    updateAvailable,
-    canUpdate: installer !== "source" && installer !== "standalone" && installer !== "mise" && updateAvailable,
-    command,
-    releaseNotesUrl: RELEASE_NOTES_URL,
-    ...(reason ? { reason } : {}),
-  };
 }
 
 function newJobId(): string {
