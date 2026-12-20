@@ -85,18 +85,17 @@ export async function handleModelRoutes(ctx: ManagementContext): Promise<Respons
     return { catalogRefresh, clientIntegrations };
   };
 
-  {
-    const discovery = await handleModelDiscoveryRoutes(ctx);
-    if (discovery) return discovery;
+  if (url.pathname === "/api/model-discovery" || url.pathname === "/api/model-discovery/acknowledge" || url.pathname === "/api/model-discovery/refresh") {
+    return handleModelDiscoveryRoutes(ctx);
   }
 
 
 
   // Refresh only this provider and record arrivals through the shared new-model policy.
 
-  {
-    const aliases = await handleModelAliasRoutes(ctx);
-    if (aliases) return aliases;
+  if (url.pathname === "/api/aliases" || url.pathname === "/api/default-aliases"
+    || /^\/api\/providers\/[^/]+\/(?:alias|alias-template|model-aliases)$/.test(url.pathname)) {
+    return handleModelAliasRoutes(ctx);
   }
 
 
@@ -129,22 +128,20 @@ export async function handleModelRoutes(ctx: ManagementContext): Promise<Respons
     return jsonResponse(await listManagementModelRows(config, { allowSuperseded: true, ...roster }));
   }
 
-  {
-    const pricing = await handleModelPricingRoutes(ctx);
-    if (pricing) return pricing;
+  if (url.pathname === "/api/pricing/refresh"
+    || /^\/api\/providers\/[^/]+\/(?:model-costs|price-multiplier)$/.test(url.pathname)) {
+    return handleModelPricingRoutes(ctx);
   }
 
 
 
-  {
-    const displayNames = await handleModelDisplayNameRoutes(ctx);
-    if (displayNames) return displayNames;
+  if (/^\/api\/providers\/[^/]+\/model-display-names$/.test(url.pathname)) {
+    return handleModelDisplayNameRoutes(ctx);
   }
 
   
-  {
-    const clientConfig = await handleClientConfigRoute(ctx);
-    if (clientConfig) return clientConfig;
+  if (url.pathname === "/api/client-config" && req.method === "GET") {
+    return handleClientConfigRoute(ctx);
   }
 
   // Enable/disable models: which routed models Codex sees. PUT hides them from the catalog +
@@ -158,20 +155,17 @@ export async function handleModelRoutes(ctx: ManagementContext): Promise<Respons
     return jsonResponse({ ok: true, disabled, ...await convergeVisibleCatalogs() });
   }
 
-  {
-    const visibility = await handleModelVisibilityRoutes(ctx);
-    if (visibility) return visibility;
+  if (url.pathname === "/api/model-visibility" && req.method === "PUT") {
+    return handleModelVisibilityRoutes(ctx);
   }
 
-  {
-    const customModels = await handleCustomModelRoutes(ctx);
-    if (customModels) return customModels;
+  if (url.pathname === "/api/custom-models" || url.pathname.startsWith("/api/custom-models/")) {
+    return handleCustomModelRoutes(ctx);
   }
 
 
-  {
-    const settingsRoute = await handleModelSettingsRoute(ctx);
-    if (settingsRoute) return settingsRoute;
+  if (url.pathname === "/api/model-settings" && req.method === "PUT") {
+    return handleModelSettingsRoute(ctx);
   }
 
 
@@ -183,9 +177,8 @@ export async function handleModelRoutes(ctx: ManagementContext): Promise<Respons
   // Per-provider catalog allowlist (issue #52): when a provider has a non-empty selectedModels list,
   // only those ids ship to Codex's catalog / /v1/models. GET returns the CURRENT selection plus the
   // FULL available set per provider (unfiltered — the picker needs everything to choose from).
-  {
-    const selection = await handleModelSelectionRoutes(ctx);
-    if (selection) return selection;
+  if (url.pathname === "/api/selected-models" || url.pathname === "/api/model-presets") {
+    return handleModelSelectionRoutes(ctx);
   }
   return null;
 }
