@@ -35,6 +35,13 @@ type ProviderPatchApplication =
       headersTouched: boolean;
     };
 
+/**
+ * Apply the recognized PATCH field mask onto a provider copy. The caller runs this once
+ * for validation and again inside the config mutation lock against the newest provider,
+ * so a concurrent PATCH cannot be erased by a save of a stale snapshot. Only synchronous
+ * checks live here; the async destination probe stays in the route.
+ */
+
 export function applyProviderPatchFields(
   name: string,
   provider: OcxProviderConfig,

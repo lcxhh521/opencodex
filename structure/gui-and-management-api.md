@@ -574,7 +574,7 @@ Pairing-grant source limiting applies only to invalid guesses from an allowed br
 
 Provider editor snapshots and management writes validate provider-wide `inputModalities` through `providerManagementConfigError` in `src/server/auth-cors.ts`, sharing the [config modality contract](config.md#explicit-per-model-capability-declarations). The model catalog describes capability. The [runtime](runtime.md) separately checks the requesting key’s scope against the selected Vision helper. Malformed declarations are refused before persistence or catalog refresh; the field remains editor-owned rather than a credential or derived DTO field. `PUT /api/combos` shares this transaction for combo changes, rename references, disabled selectors and request-only Vision Sidecar enrollment; see `tests/routing/combo-vision-enrollment.test.ts`.
 
-`src/server/management/provider-routes.ts` commits every provider PATCH variant through
+`src/server/management/provider-patch-route.ts` commits every provider PATCH variant through
 `src/server/management/provider-patch-transaction.ts`, including standalone default-provider
 and account-mode changes. The synchronous mutation lock encloses snapshot, mutation, save,
 and pre-publication failure restoration. Field masks are replayed against the latest provider under that same
