@@ -728,14 +728,15 @@ export async function handleIntegrationRoutes(ctx: ManagementContext): Promise<R
 
 
 
-  {
-    const journal = await handleIntegrationJournalRoutes(ctx);
-    if (journal) return journal;
+  if (url.pathname === "/api/client-integrations/journal") {
+    return handleIntegrationJournalRoutes(ctx);
   }
-
-  {
-    const preview = await handleIntegrationPreviewRoutes(ctx);
-    if (preview) return preview;
+  if (url.pathname === "/api/client-integrations/preview"
+    || url.pathname === "/api/client-integrations/restore"
+    || url.pathname === "/api/client-integrations/restore/preview"
+    || url.pathname === "/api/client-integrations/commandcode/restore"
+    || url.pathname === "/api/client-integrations/commandcode/restore/preview") {
+    return handleIntegrationPreviewRoutes(ctx);
   }
 
 

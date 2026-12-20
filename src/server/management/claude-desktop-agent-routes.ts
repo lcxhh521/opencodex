@@ -152,9 +152,8 @@ export async function handleClaudeDesktopAgentRoutes(ctx: ManagementContext): Pr
       return jsonResponse({ error: error instanceof Error ? error.message : String(error) }, 400);
     }
   }
-  {
-    const applied = await handleClaudeDesktopApplyRoute(ctx);
-    if (applied) return applied;
+  if (url.pathname === "/api/claude-desktop/apply" && req.method === "POST") {
+    return handleClaudeDesktopApplyRoute(ctx);
   }
 
   // Desktop applied-state + health status.
