@@ -14,7 +14,7 @@ const writerContracts: Record<string, string[]> = {
     "streamMode", "codexAutoStart", "appOwnedMemoryBudgetMb", "codexAccountNamespaces",
     "codexAccountPickerEnabled", "oauthOpenBrowser",
   ],
-  "src/server/management/combo-routes.ts": ["combos"],
+  "src/server/management/combo-collection-routes.ts": ["combos"],
   "src/server/management/routing-profile-routes.ts": ["routingProfiles"],
   "src/providers/context-cap.ts": ["providerContextCaps"],
   "src/codex/account-priority.ts": ["codexAccountPriorities", "activeCodexAccountPinned"],

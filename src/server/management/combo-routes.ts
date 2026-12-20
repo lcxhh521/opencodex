@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { handleComboPutRoute } from "./combo-put-route";
+import { handleComboDeleteRoute, handleComboGetRoute } from "./combo-collection-routes";
 import { readFileSync } from "node:fs";
 import type { CatalogModel } from "../../codex/catalog";
 import { catalogModelSlug, invalidateCodexModelsCache, nativeModelRows, uniqueCatalogModelsForPublicList } from "../../codex/catalog";
@@ -249,80 +250,13 @@ export async function handleComboRoutes(ctx: ManagementContext): Promise<Respons
   }
 
   if (url.pathname === "/api/combos" && req.method === "GET") {
-    const selectors = url.searchParams.getAll("fallbackTarget");
-    if (selectors.length) {
-      if (selectors.length > 64 || selectors.some(selector => selector.length > 512)) {
-        return jsonResponse({ error: "Too many or oversized fallback targets" }, 400);
-      }
-      const { routeConcreteModel } = await import("../../router");
-      const { comboTargetRequiresConsent } = await import("../responses/combo-admission-snapshot");
-      const routes = Object.fromEntries([...new Set(selectors)].map(selector => {
-        const slash = selector.indexOf("/");
-        const provider = selector.slice(0, slash);
-        const model = selector.slice(slash + 1);
-        if (slash < 1 || !model || !Object.hasOwn(config.providers, provider) || config.providers[provider]?.disabled) return [selector, null];
-        try {
-          const route = routeConcreteModel(config, selector);
-          return [selector, {
-            provider: route.providerName, model: route.modelId,
-            requiresConsent: comboTargetRequiresConsent(config, { provider, model }, true, route),
-          }];
-        } catch {
-          return [selector, null];
-        }
-      }));
-      return jsonResponse({ routes });
-    }
-    const { comboPublicModelId, getCombo, listComboIds } = await import("../../combos");
-    const { configuredComboProviderBilling } = await import("../../combos/billing");
-    return jsonResponse({
-      combos: listComboIds(config).map(id => {
-        const combo = getCombo(config, id)!;
-        return {
-          id,
-          model: comboPublicModelId(id, combo),
-          ...sparseComboConfig(combo),
-          revision: comboRevision(config.combos![id]!),
-        };
-      }),
-      // The dashboard labels targets with the billing class the quota-only dispatcher applies.
-      providerBilling: Object.fromEntries(Object.entries(config.providers)
-        .map(([name, provider]) => [name, configuredComboProviderBilling({ ...provider, name })])),
-    });
+    return handleComboGetRoute(ctx);
   }
 
-  {
-    if (url.pathname === "/api/combos" && req.method === "PUT") return handleComboPutRoute(ctx);
-  }
+  if (url.pathname === "/api/combos" && req.method === "PUT") return handleComboPutRoute(ctx);
 
   if (url.pathname === "/api/combos" && req.method === "DELETE") {
-    const id = url.searchParams.get("id")?.trim();
-    if (!id) return jsonResponse({ error: "id query param is required" }, 400);
-    if (!Object.hasOwn(config.combos ?? {}, id)) {
-      return jsonResponse({ error: "unknown combo" }, 404);
-    }
-    const dependents = Object.entries(config.combos ?? {}).filter(([otherId, combo]) =>
-      otherId !== id && typeof combo.decisionModel === "string"
-      && resolveComboId(config, normalizeDecisionModelSelector(config, combo.decisionModel.trim())) === id,
-    ).map(([otherId]) => otherId);
-    if (dependents.length) {
-      return jsonResponse({ error: `combo "${id}" is referenced by decisionModel in combos: ${dependents.join(", ")}`,
-        code: "combo_has_dependent_combos", combos: dependents }, 409);
-    }
-    const { clearComboSelectionState, clearComboTargetCooldowns } = await import("../../combos");
-    delete config.combos![id];
-    if (Object.keys(config.combos!).length === 0) deleteConfigTopLevelKey(config, "combos");
-    try {
-      saveConfigPreservingClaudeCode(config);
-    } catch (error) {
-      if (error instanceof ConfigWritePublishedError) notifyLiveConfigObservers(config);
-      throw error;
-    }
-    reconcileLiveStateStores();
-    clearComboSelectionState(id);
-    clearComboTargetCooldowns(id);
-    const catalogRefresh = await convergeCodexCatalog();
-    return jsonResponse({ success: true, id, catalogRefresh });
+    return handleComboDeleteRoute(ctx);
   }
   return null;
 }
