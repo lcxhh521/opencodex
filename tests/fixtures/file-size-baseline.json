@@ -35,7 +35,7 @@
     "native/ocx-child/src/toml_surgeon.rs": 1509,
     "native/ocx-child/tests/conformance.rs": 2020,
     "native/ocx-child/tests/relay_and_lifecycle.rs": 1291,
-    "src/adapters/openai-chat.ts": 822,
+    "src/adapters/openai-chat.ts": 422,
     "src/adapters/openai-responses.ts": 6,
     "src/bridge.ts": 7,
     "src/codex/auth-api.ts": 43,
