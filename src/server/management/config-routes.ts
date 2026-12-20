@@ -1,28 +1,26 @@
 import { readConfigForAdmittedMutation } from "../../config/persisted-mutation";
 import { getConfigDir as configRoot, withConfigDirHardeningSettled as settleConfigRoot } from "../../config/paths";
 import { WindowsSecretAclSettleTimeoutError } from "../../lib/windows-secret-acl";
-import { captureConfigTopLevelRollback } from "../../config/rebase-provenance";
-import type { IntegrationClientId } from "../../integrations/registry";
+import { IntegrationClientId } from "../../integrations/registry";
 import { isDeepStrictEqual } from "node:util";
 import { nativeContextLimits } from "../../codex/catalog";
-import { loadConfig, saveConfigPreservingClaudeCode } from "../../config";
+import { loadConfig } from "../../config";
 import { captureDesktopAppliedMarker, commitDesktopAppliedMarker } from "../../claude/desktop-applied-marker";
 import { siblingOfLivePort } from "../../codex/sibling-start";
 import { handleSidecarSettingsRoutes } from "./sidecar-settings-routes";
 import { handleShadowCallSettingsRoutes } from "./shadow-call-settings-routes";
+import { handleAutoReviewSettingsRoutes } from "./auto-review-settings-routes";
 import { handleSettingsPutRoute } from "./settings-put-route";
 import { handleSettingsGetRoute } from "./settings-get-route";
 import { providerHasStoredApiKey } from "../../providers/api-keys";
-import type { OcxConfig } from "../../types";
-import { autoReviewOverrideConfigError } from "../../config/provider-validation";
-import { ConfigWritePublishedError } from "../../config/persist-unlocked";
+import { OcxConfig } from "../../types";
 import { jsonResponse, safeConfigDTO } from "../auth-cors";
 import { withProviderCatalogCapabilityDTO } from "./provider-capability-config";
 import { getCachedStartupHealth, invalidateStartupHealthCache } from "../startup-health-cache";
 import { runWindowsTrayAction } from "../windows-tray-control";
 import { runStartupInstallAction, type StartupInstallAction } from "../startup-action-control";
-import { isPlainRecord, fetchAllModels } from "./shared";
-import type { ManagementContext } from "./context";
+import { fetchAllModels } from "./shared";
+import { ManagementContext } from "./context";
 import { readManagementJsonBody, rethrowManagementBodyTooLarge } from "./body";
 
 export function quotaAutoRefreshSettings(config: OcxConfig) {
@@ -219,9 +217,8 @@ async function handleConfigRoutesImpl(ctx: ManagementContext): Promise<Response 
     return jsonResponse({ error: "Full config PUT is disabled. Use /api/providers POST for provider changes." }, 405);
   }
 
-  {
-    const settingsGet = await handleSettingsGetRoute(ctx);
-    if (settingsGet) return settingsGet;
+  if (url.pathname === "/api/settings" && req.method === "GET") {
+    return handleSettingsGetRoute(ctx);
   }
 
 
@@ -273,9 +270,8 @@ async function handleConfigRoutesImpl(ctx: ManagementContext): Promise<Response 
     }
   }
 
-  {
-    const settingsRoute = await handleSettingsPutRoute(ctx);
-    if (settingsRoute) return settingsRoute;
+  if (url.pathname === "/api/settings" && req.method === "PUT") {
+    return handleSettingsPutRoute(ctx);
   }
 
   if (url.pathname === "/api/diagnostics/project-config" && req.method === "GET") {
@@ -374,59 +370,18 @@ async function handleConfigRoutesImpl(ctx: ManagementContext): Promise<Response 
   }
 
 
-  const sidecarRoute = await handleSidecarSettingsRoutes(ctx);
-  if (sidecarRoute) return sidecarRoute;
+  if (url.pathname === "/api/sidecar-settings") {
+    return handleSidecarSettingsRoutes(ctx);
+  }
 
-  {
-    const shadowCall = await handleShadowCallSettingsRoutes(ctx);
-    if (shadowCall) return shadowCall;
+  if (url.pathname === "/api/shadow-call-settings") {
+    return handleShadowCallSettingsRoutes(ctx);
   }
 
 
-  if (url.pathname === "/api/auto-review-settings" && req.method === "GET") {
-    const override = config.autoReviewOverride ?? {};
-    return jsonResponse({ enabled: override.enabled === true, model: override.model?.trim() ?? "" });
+  if (url.pathname === "/api/auto-review-settings" || url.pathname === "/api/auto-review-settings/effective") {
+    return handleAutoReviewSettingsRoutes(ctx);
   }
 
-  // #9489: the reviewer each synced catalog row resolves to and the setting that supplies it,
-  // computed by the catalog writer's own resolution. Read-only; the selectors are catalog slugs.
-  if (url.pathname === "/api/auto-review-settings/effective" && req.method === "GET") {
-    const [{ readCurrentCodexCatalog }, { describeAutoReviewModels }] = await Promise.all([
-      import("../../codex/catalog/bundled"),
-      import("../../codex/catalog/auto-review"),
-    ]);
-    const rows = describeAutoReviewModels(readCurrentCodexCatalog()?.models, config);
-    return jsonResponse({ rows, selectors: rows.map(row => row.slug) });
-  }
-
-  if (url.pathname === "/api/auto-review-settings" && req.method === "PUT") {
-    let raw: unknown;
-    try { raw = await readManagementJsonBody(req); } catch (error) { rethrowManagementBodyTooLarge(error); return jsonResponse({ error: "invalid JSON body" }, 400); }
-    if (!isPlainRecord(raw)) return jsonResponse({ error: "body must be a JSON object" }, 400);
-    const body = raw as { enabled?: unknown; model?: unknown };
-    const shapeError = autoReviewOverrideConfigError(body, "body");
-    if (shapeError) return jsonResponse({ error: shapeError }, 400);
-    await settleConfigRoot(configRoot(), () => {
-      const rollback = captureConfigTopLevelRollback(config, ["autoReviewOverride"]);
-      try {
-        config.autoReviewOverride = { ...config.autoReviewOverride };
-        if (typeof body.enabled === "boolean") config.autoReviewOverride.enabled = body.enabled;
-        if (typeof body.model === "string") {
-          const trimmed = body.model.trim();
-          if (trimmed === "") delete config.autoReviewOverride.model;
-          else config.autoReviewOverride.model = trimmed;
-        }
-        (deps.saveConfigPreservingClaudeCode ?? saveConfigPreservingClaudeCode)(config);
-      } catch (error) {
-        if (!(error instanceof ConfigWritePublishedError)) rollback();
-        throw error;
-      }
-    });
-    // The catalog carries the reviewer stamps, so the new selector has to reach it now; the
-    // disposition travels in the body like every other catalog-affecting route.
-    const catalogRefresh = await convergeCodexCatalog();
-    const override = config.autoReviewOverride ?? {};
-    return jsonResponse({ ok: true, enabled: override.enabled === true, model: override.model ?? "", catalogRefresh });
-  }
   return null;
 }
