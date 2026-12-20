@@ -8,9 +8,8 @@ import { createAnthropicReplayCapture } from "./anthropic-replay";
 import { withAnthropicProgressUpdates } from "./anthropic-progress";
 import type { IncomingMeta, ProviderAdapter } from "./base";
 import { createAdapterTierMetadata, type AdapterTierMetadata } from "../providers/fastwire";
-import { ANTHROPIC_FAST_MODE_BETA, mergeAnthropicBetaHeader } from "../providers/anthropic-fast";
+import { mergeAnthropicBetaHeader } from "../providers/anthropic-fast";
 import { applyCommandCodeProviderSessionHeader } from "../providers/command-code-session";
-import { createToolCallIdAllocator, type ToolCallIdAllocator } from "./tool-call-id";
 import { debugDroppedFrame } from "../lib/debug";
 import { reportResponseServedModel } from "../lib/response-served-model";
 import type {
