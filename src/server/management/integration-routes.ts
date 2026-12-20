@@ -9,6 +9,7 @@
  * Design of record: devlog/_fin/260802_client_toggle_api/040_wp4_management_api.md.
  */
 import { integrationCollectionResponse } from "./integration-collection-route";
+import { piSyncResponse } from "./integration-pi-sync-route";
 import { handleIntegrationJournalRoutes } from "./integration-journal-routes";
 import { handleIntegrationPreviewRoutes } from "./integration-preview-routes";
 import { handleIntegrationClientRoute } from "./integration-client-route";
@@ -475,26 +476,6 @@ export async function readJsonBody(ctx: ManagementContext): Promise<unknown | Re
  * elsewhere, so the refresh runs here, against this process's config, router and roster.
  */
 export const PI_SYNC_PATH = "/api/client-integrations/pi/sync";
-
-async function piSyncResponse(ctx: ManagementContext): Promise<Response> {
-  const body = await readJsonBody(ctx);
-  if (body instanceof Response) return body;
-  if (!isPlainRecord(body) || Object.keys(body).length !== 0) {
-    return jsonResponse({ error: "Pi sync expects an empty object", code: "invalid_pi_sync_body" }, 400, ctx.req, ctx.config);
-  }
-  const { refreshOwnedCatalogIntegrations } = await import("../../integrations/catalog-refresh");
-  const results = await refreshOwnedCatalogIntegrations({
-    config: ctx.config,
-    port: managementInferencePort(ctx),
-    models: () => loadExportModels(ctx.config),
-    store: integrationStore(),
-    ...pathOverrides(),
-    ...(integrationMutationTestHooks?.io ? { io: integrationMutationTestHooks.io } : {}),
-  }, ["pi"]);
-  const ok = results.every(result => result.ok);
-  return jsonResponse({ ok, clientId: "pi", results }, ok ? 200 : 207, ctx.req, ctx.config);
-}
-
 export async function handleIntegrationRoutes(ctx: ManagementContext): Promise<Response | null> {
   // The Antigravity app and agy CLI connectors are only read by their dashboard tab and CLI; load on demand.
   if (ctx.url.pathname === "/api/gateway-clients" || ctx.url.pathname.startsWith("/api/gateway-clients/")) {
