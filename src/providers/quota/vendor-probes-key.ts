@@ -63,6 +63,8 @@ import { fetchClineQuota } from './vendor-probes-cline';
 export { fetchClineQuota };
 import { fetchMistralQuota } from './vendor-probes-mistral';
 export { fetchMistralQuota };
+import { fetchOpenCodeGoQuota } from './vendor-probes-opencode-go';
+export { fetchOpenCodeGoQuota };
 export async function quotaFetch(providerName: string, config: OcxProviderConfig, url: string, init: RequestInit): Promise<Response> {
   const egress = resolveProviderEgress({ providerName, provider: config, url });
   return configuredOutboundFetch(url, { ...init, ...providerEgressFetchInit(egress) });
@@ -77,7 +79,7 @@ export async function quotaFetch(providerName: string, config: OcxProviderConfig
 const KIMI_CODE_REGIONAL_BASE_URL = "https://api.kimi.ai/coding/v1";
 const A6API_BASE_URL = "https://api.a6api.com";
 const OPENCODE_GO_BASE_URL = "https://opencode.ai/zen/go/v1";
-const OPENCODE_GO_USAGE_URL = `${OPENCODE_GO_BASE_URL}/usage`;
+export const OPENCODE_GO_USAGE_URL = `${OPENCODE_GO_BASE_URL}/usage`;
 export const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 export const DEEPSEEK_BASE_URL = "https://api.deepseek.com";
 export const MISTRAL_BASE_URL = "https://api.mistral.ai";
@@ -97,7 +99,7 @@ function isCanonicalA6apiBaseUrl(baseUrl: string): boolean {
   return normalized === A6API_BASE_URL || normalized === `${A6API_BASE_URL}/v1`;
 }
 
-function isCanonicalOpenCodeGoBaseUrl(baseUrl: string): boolean {
+export function isCanonicalOpenCodeGoBaseUrl(baseUrl: string): boolean {
   return normalizedBaseUrl(baseUrl) === OPENCODE_GO_BASE_URL;
 }
 
@@ -289,54 +291,6 @@ async function fetchA6apiQuota(provider: string, config: OcxProviderConfig): Pro
   };
   // The credit balance funds inference itself, so display and routing scope agree.
   return keyReport(provider, "a6api:billing", quota, config, apiKey, quota);
-}
-
-function parseOpenCodeGoUsageWindow(value: unknown): { percent: number; resetAt?: number } | null {
-  const row = asRecord(value);
-  if (!row) return null;
-  const percent = normalizePercent(row.percent);
-  if (percent === undefined) return null;
-  const resetAt = normalizeResetAt(row.resetsAt);
-  return { percent, ...(resetAt !== undefined ? { resetAt } : {}) };
-}
-
-async function fetchOpenCodeGoQuota(provider: string, config: OcxProviderConfig): Promise<ProviderQuotaProbeResult> {
-  // Never send a configured API key when the provider destination is not the built-in Go endpoint.
-  if (!isCanonicalOpenCodeGoBaseUrl(config.baseUrl)) return null;
-  const apiKey = resolveProviderApiKey(config.apiKey)?.trim();
-  if (!apiKey) return null;
-  const response = await quotaFetch(provider, config, OPENCODE_GO_USAGE_URL, {
-    headers: { Accept: "application/json", Authorization: `Bearer ${apiKey}` },
-    redirect: "error",
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-  if (!response.ok) {
-    return response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429
-      ? TERMINAL_QUOTA_FAILURE
-      : null;
-  }
-  const body = asRecord(await readQuotaJson(response));
-  const usage = asRecord(body?.usage);
-  if (!usage) return null;
-  const rolling = parseOpenCodeGoUsageWindow(usage.rolling);
-  const weekly = parseOpenCodeGoUsageWindow(usage.weekly);
-  const monthly = parseOpenCodeGoUsageWindow(usage.monthly);
-  const quota: ProviderQuota = {
-    ...(rolling ? {
-      fiveHourPercent: rolling.percent,
-      ...(rolling.resetAt !== undefined ? { fiveHourResetAt: rolling.resetAt } : {}),
-    } : {}),
-    ...(weekly ? {
-      weeklyPercent: weekly.percent,
-      ...(weekly.resetAt !== undefined ? { weeklyResetAt: weekly.resetAt } : {}),
-    } : {}),
-    ...(monthly ? {
-      monthlyPercent: monthly.percent,
-      ...(monthly.resetAt !== undefined ? { monthlyResetAt: monthly.resetAt } : {}),
-    } : {}),
-    updatedAt: Date.now(),
-  };
-  return keyReport(provider, "opencode-go:usage", quota, config, apiKey, quota);
 }
 
 function quotaResetAt(row: Record<string, unknown>): number | undefined {
