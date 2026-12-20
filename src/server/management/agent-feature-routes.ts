@@ -59,9 +59,8 @@ if (url.pathname === "/api/v2" && req.method === "GET") {
   });
 }
 
-  {
-    const v2Put = await handleV2FeaturePutRoute(ctx);
-    if (v2Put) return v2Put;
+  if (url.pathname === "/api/v2" && req.method === "PUT") {
+    return handleV2FeaturePutRoute(ctx);
   }
 
 // default_mode_request_user_input feature toggle (Codex Auth page). GET reads the

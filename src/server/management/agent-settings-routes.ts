@@ -233,23 +233,22 @@ async function handleAgentSettingsRoutesImpl(ctx: ManagementContext): Promise<Re
     } catch { /* best-effort */ }
   }
 
-  const featureRoute = await handleCodexFeatureRoutes(ctx);
-  if (featureRoute) return featureRoute;
+  if (url.pathname === "/api/v2" || url.pathname === "/api/codex-auth/features/default-mode-request-user-input") {
+    return handleCodexFeatureRoutes(ctx);
+  }
 
   // Subagent prompt injection model: single native or routed model whose info is
   // dynamically injected into the v1 proactive prompt, plus an optional reasoning
   // effort the prompt tells the agent to pass to spawn_agent. GET returns the current
   // picks + available models/efforts; PUT sets or clears them.
-  {
-    const injection = await handleInjectionModelRoutes(ctx);
-    if (injection) return injection;
+  if (url.pathname === "/api/injection-model" || url.pathname === "/api/injection-model/suggest") {
+    return handleInjectionModelRoutes(ctx);
   }
   // Read-only: sizes the described delegated work and proposes a model and effort from the
   // same options GET offers. The page applies an accepted proposal through the PUT below.
 
-  {
-    const policy = await handleAgentModelPolicyRoutes(ctx);
-    if (policy) return policy;
+  if (url.pathname === "/api/effort-caps" || url.pathname === "/api/subagent-model-fallback") {
+    return handleAgentModelPolicyRoutes(ctx);
   }
 
   if (url.pathname === "/api/subagent-models") {
@@ -261,9 +260,8 @@ async function handleAgentSettingsRoutesImpl(ctx: ManagementContext): Promise<Re
   // Grok Build: view of the managed fence in ~/.grok/config.toml plus the candidate
   // catalog and the user's selection. The fence itself is still written ONLY by
   // injectGrokConfig — the write routes below carry no path/host/port/body input.
-  {
-    const grok = await handleGrokAgentRoutes(ctx);
-    if (grok) return grok;
+  if (url.pathname === "/api/grok" || url.pathname === "/api/grok/selection" || url.pathname === "/api/grok/apply") {
+    return handleGrokAgentRoutes(ctx);
   }
 
   // Writes CONFIG only. ~/.grok/config.toml is still written exclusively by
@@ -274,13 +272,11 @@ async function handleAgentSettingsRoutesImpl(ctx: ManagementContext): Promise<Re
   // duplicated here. Accepts no body: every input comes from persisted state.
 
   // Claude Desktop profile: routed/native model assignments for the Desktop 3P config.
-  {
-    const desktopRoute = await handleClaudeDesktopAgentRoutes(ctx);
-    if (desktopRoute) return desktopRoute;
+  if (url.pathname === "/api/claude-desktop" || url.pathname.startsWith("/api/claude-desktop/")) {
+    return handleClaudeDesktopAgentRoutes(ctx);
   }
-  {
-    const claudeCodeRoute = await handleClaudeCodeAgentRoutes(ctx);
-    if (claudeCodeRoute) return claudeCodeRoute;
+  if (url.pathname === "/api/claude-code" || url.pathname.startsWith("/api/claude-code/")) {
+    return handleClaudeCodeAgentRoutes(ctx);
   }
   return null;
 }
