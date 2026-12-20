@@ -14,7 +14,6 @@
  */
 
 import {
-  ARTIFACT_CLASSES,
   EVIDENCE_LAYERS,
   EXECUTION_MODES,
   EVENT_KINDS,
@@ -32,12 +31,7 @@ import {
   LabProjectionUnavailableError,
   LAB_QUERY_MAX_PAGE_SIZE,
   PASSIVE_PRODUCTION_MAX_LIMIT,
-  queryLabArtifactByDigest,
-  queryLabArtifacts,
   queryLabCatalogEntries,
-  queryLabEventById,
-  queryLabEvents,
-  queryLabObservations,
   queryLabStatus,
   queryLabSubjectById,
   queryLabSubjects,
@@ -47,6 +41,7 @@ import {
 import { jsonResponse } from "../auth-cors";
 import type { ManagementContext } from "./context";
 import { handleLabPublicRoutes } from "./lab-public-routes";
+import { handleLabEvidenceRoutes } from "./lab-evidence-routes";
 
 function parseQueryInt(raw: string | null): number | undefined | "invalid" {
   if (raw === null) return undefined;
@@ -78,7 +73,7 @@ export function projectionErrorResponse(err: unknown, ctx: ManagementContext): R
   return null;
 }
 
-function parseLimit(
+export function parseLimit(
   raw: string | null,
   ctx: ManagementContext,
   max = LAB_QUERY_MAX_PAGE_SIZE,
@@ -103,7 +98,7 @@ function parseLimit(
   return parsed;
 }
 
-function parseRange(
+export function parseRange(
   fromRaw: string | null,
   toRaw: string | null,
   ctx: ManagementContext,
@@ -122,7 +117,7 @@ function parseRange(
   return { from: fromParsed, to: toParsed };
 }
 
-function parseLayer(raw: string | null, ctx: ManagementContext): EvidenceLayer | undefined | Response {
+export function parseLayer(raw: string | null, ctx: ManagementContext): EvidenceLayer | undefined | Response {
   if (!raw) return undefined;
   const trimmed = raw.trim();
   if (!EVIDENCE_LAYERS.includes(trimmed as EvidenceLayer)) {
@@ -140,7 +135,7 @@ function parseVerdict(raw: string | null, ctx: ManagementContext): Compatibility
   return trimmed as CompatibilityVerdict;
 }
 
-function parseEventKind(raw: string | null, ctx: ManagementContext): LabEventKind | undefined | Response {
+export function parseEventKind(raw: string | null, ctx: ManagementContext): LabEventKind | undefined | Response {
   if (!raw) return undefined;
   const trimmed = raw.trim();
   if (!EVENT_KINDS.includes(trimmed as LabEventKind)) {
@@ -149,7 +144,7 @@ function parseEventKind(raw: string | null, ctx: ManagementContext): LabEventKin
   return trimmed as LabEventKind;
 }
 
-function parseOutcome(raw: string | null, ctx: ManagementContext): ObservationOutcome | undefined | Response {
+export function parseOutcome(raw: string | null, ctx: ManagementContext): ObservationOutcome | undefined | Response {
   if (!raw) return undefined;
   const trimmed = raw.trim();
   if (!OUTCOMES.includes(trimmed as ObservationOutcome)) {
@@ -158,7 +153,7 @@ function parseOutcome(raw: string | null, ctx: ManagementContext): ObservationOu
   return trimmed as ObservationOutcome;
 }
 
-function parseExecutionMode(raw: string | null, ctx: ManagementContext): ExecutionMode | undefined | Response {
+export function parseExecutionMode(raw: string | null, ctx: ManagementContext): ExecutionMode | undefined | Response {
   if (!raw) return undefined;
   const trimmed = raw.trim();
   if (!EXECUTION_MODES.includes(trimmed as ExecutionMode)) {
@@ -167,7 +162,7 @@ function parseExecutionMode(raw: string | null, ctx: ManagementContext): Executi
   return trimmed as ExecutionMode;
 }
 
-function rejectUnsafeId(id: string, ctx: ManagementContext): Response | null {
+export function rejectUnsafeId(id: string, ctx: ManagementContext): Response | null {
   if (id.includes("/") || id.includes("\\") || id.includes("%2f") || id.includes("%5c")) {
     return errorResponse("not_found", "unknown resource", 404, ctx);
   }
@@ -177,7 +172,7 @@ function rejectUnsafeId(id: string, ctx: ManagementContext): Response | null {
   return null;
 }
 
-function decodePathSegment(raw: string): string | null {
+export function decodePathSegment(raw: string): string | null {
   try {
     return decodeURIComponent(raw);
   } catch {
@@ -185,7 +180,7 @@ function decodePathSegment(raw: string): string | null {
   }
 }
 
-function paginatedEnvelope<T>(page: { items: T[]; nextCursor?: string; hasMore: boolean }, key: string) {
+export function paginatedEnvelope<T>(page: { items: T[]; nextCursor?: string; hasMore: boolean }, key: string) {
   return {
     [key]: page.items,
     hasMore: page.hasMore,
@@ -287,125 +282,12 @@ export async function handleLabRoutes(ctx: ManagementContext): Promise<Response 
     }
   }
 
-  if (url.pathname === "/api/lab/observations") {
-    const limit = parseLimit(url.searchParams.get("limit"), ctx);
-    if (limit instanceof Response) return limit;
-    const range = parseRange(url.searchParams.get("from"), url.searchParams.get("to"), ctx);
-    if (range instanceof Response) return range;
-    const layer = parseLayer(url.searchParams.get("layer"), ctx);
-    if (layer instanceof Response) return layer;
-    const outcome = parseOutcome(url.searchParams.get("outcome"), ctx);
-    if (outcome instanceof Response) return outcome;
-    const executionMode = parseExecutionMode(url.searchParams.get("executionMode"), ctx);
-    if (executionMode instanceof Response) return executionMode;
-    try {
-      const page = queryLabObservations({
-        subjectId: url.searchParams.get("subjectId")?.trim() || undefined,
-        layer,
-        suiteId: url.searchParams.get("suiteId")?.trim() || undefined,
-        scenarioId: url.searchParams.get("scenarioId")?.trim() || undefined,
-        outcome,
-        executionMode,
-        from: range.from,
-        to: range.to,
-      }, url.searchParams.get("cursor"), limit);
-      return jsonResponse(paginatedEnvelope(page, "observations"), 200, req, config);
-    } catch (err) {
-      const mapped = projectionErrorResponse(err, ctx);
-      if (mapped) return mapped;
-      return errorResponse("server_error", "internal lab read failure", 500, ctx);
-    }
-  }
-
-  if (url.pathname === "/api/lab/events") {
-    const limit = parseLimit(url.searchParams.get("limit"), ctx);
-    if (limit instanceof Response) return limit;
-    const range = parseRange(url.searchParams.get("from"), url.searchParams.get("to"), ctx);
-    if (range instanceof Response) return range;
-    const eventKind = parseEventKind(url.searchParams.get("eventKind"), ctx);
-    if (eventKind instanceof Response) return eventKind;
-    const excludedRaw = url.searchParams.get("excluded");
-    if (excludedRaw !== null && excludedRaw !== "true" && excludedRaw !== "false") {
-      return errorResponse("invalid_excluded", "excluded must be true or false", 400, ctx);
-    }
-    const excluded = excludedRaw === "true" ? true : excludedRaw === "false" ? false : undefined;
-    try {
-      const page = queryLabEvents({
-        eventKind,
-        subjectId: url.searchParams.get("subjectId")?.trim() || undefined,
-        from: range.from,
-        to: range.to,
-        excluded,
-      }, url.searchParams.get("cursor"), limit);
-      return jsonResponse(paginatedEnvelope(page, "events"), 200, req, config);
-    } catch (err) {
-      const mapped = projectionErrorResponse(err, ctx);
-      if (mapped) return mapped;
-      return errorResponse("server_error", "internal lab read failure", 500, ctx);
-    }
-  }
-
-  const eventMatch = url.pathname.match(/^\/api\/lab\/events\/([^/]+)$/);
-  if (eventMatch) {
-    const eventId = decodePathSegment(eventMatch[1]!);
-    if (eventId === null) return errorResponse("not_found", "unknown resource", 404, ctx);
-    const unsafe = rejectUnsafeId(eventId, ctx);
-    if (unsafe) return unsafe;
-    try {
-      const event = queryLabEventById(eventId);
-      if (!event) return errorResponse("not_found", "unknown event", 404, ctx);
-      return jsonResponse({ event }, 200, req, config);
-    } catch (err) {
-      const mapped = projectionErrorResponse(err, ctx);
-      if (mapped) return mapped;
-      return errorResponse("server_error", "internal lab read failure", 500, ctx);
-    }
-  }
-
-  if (url.pathname === "/api/lab/artifacts") {
-    const limit = parseLimit(url.searchParams.get("limit"), ctx);
-    if (limit instanceof Response) return limit;
-    const statusRaw = url.searchParams.get("status")?.trim();
-    const artifactClass = url.searchParams.get("artifactClass")?.trim() || undefined;
-    if (statusRaw && !["present", "corrupt", "purged_unavailable"].includes(statusRaw)) {
-      return errorResponse("invalid_status", "status must be present, corrupt, or purged_unavailable", 400, ctx);
-    }
-    if (artifactClass && !ARTIFACT_CLASSES.includes(artifactClass as (typeof ARTIFACT_CLASSES)[number])) {
-      return errorResponse(
-        "invalid_artifact_class",
-        "artifactClass must be a supported artifact class",
-        400,
-        ctx,
-      );
-    }
-    try {
-      const page = queryLabArtifacts({
-        status: statusRaw as "present" | "corrupt" | "purged_unavailable" | undefined,
-        artifactClass: artifactClass as import("../../lab/constants").ArtifactClass | undefined,
-      }, url.searchParams.get("cursor"), limit);
-      return jsonResponse(paginatedEnvelope(page, "artifacts"), 200, req, config);
-    } catch (err) {
-      const mapped = projectionErrorResponse(err, ctx);
-      if (mapped) return mapped;
-      return errorResponse("server_error", "internal lab read failure", 500, ctx);
-    }
-  }
-
-  const artifactMatch = url.pathname.match(/^\/api\/lab\/artifacts\/([^/]+)$/);
-  if (artifactMatch) {
-    const digest = decodePathSegment(artifactMatch[1]!);
-    if (digest === null) return errorResponse("not_found", "unknown resource", 404, ctx);
-    const unsafe = rejectUnsafeId(digest, ctx);
-    if (unsafe) return unsafe;
-    try {
-      const artifact = queryLabArtifactByDigest(digest);
-      if (!artifact) return errorResponse("not_found", "unknown artifact", 404, ctx);
-      return jsonResponse({ artifact }, 200, req, config);
-    } catch (err) {
-      const mapped = projectionErrorResponse(err, ctx);
-      if (mapped) return mapped;
-      return errorResponse("server_error", "internal lab read failure", 500, ctx);
-    }
+  if (url.pathname === "/api/lab/observations"
+    || url.pathname === "/api/lab/events"
+    || url.pathname.startsWith("/api/lab/events/")
+    || url.pathname === "/api/lab/artifacts"
+    || url.pathname.startsWith("/api/lab/artifacts/")) {
+    return handleLabEvidenceRoutes(ctx);
   }
 
   return null;
