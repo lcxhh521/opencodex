@@ -176,7 +176,7 @@ const basePrimitiveAllowlist: readonly (readonly [string, string])[] = [
     "bounded probe or ordinary launcher; no update control"
   ],
   [
-    "src/update/job.ts:runGuiUpdateWorker:checkUpdatePackageIntegrity(check.latestVersion, probeSpawnSync, check.installer, pnpmOwner)",
+    "src/update/job-worker.ts:runGuiUpdateWorker:checkUpdatePackageIntegrity(check.latestVersion, probeSpawnSync, check.installer, pnpmOwner)",
     "bounded probe or ordinary launcher; no update control"
   ],
   [

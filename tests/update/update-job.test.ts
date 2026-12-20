@@ -1877,7 +1877,7 @@ describe("immutable update target (WP160)", () => {
   });
 
   test("GUI worker gates integrity before spawning and fails the job on anomalous metadata", async () => {
-    const source = await Bun.file(new URL("../../src/update/job.ts", import.meta.url)).text();
+    const source = await Bun.file(new URL("../../src/update/job-worker.ts", import.meta.url)).text();
     const gateAt = source.indexOf("checkUpdatePackageIntegrity(check.latestVersion, probeSpawnSync, check.installer, pnpmOwner)");
     const cacheGateAt = source.indexOf("const cachePreflight = (io.cachePreflightFn ?? runNpmCachePreflight)();");
     const trayStopAt = source.indexOf("io.trayHandoffFn ?? defaultWorkerTrayHandoff");
