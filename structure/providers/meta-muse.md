@@ -1,6 +1,6 @@
 # Meta Muse login
 
-Meta Muse management login in `src/server/management/oauth-account-routes.ts` requires a
+Meta Muse management login in `src/server/management/oauth-login-routes.ts` requires a
 server-resolved `gui-session` before starting credential acquisition, including local import,
 device login, add-account and reauthentication. This principal is not a checkbox receipt;
 forged GUI headers and raw management credentials do not substitute for it. Direct CLI login

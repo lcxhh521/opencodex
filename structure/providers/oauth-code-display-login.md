@@ -1,7 +1,7 @@
 # OAuth code-display login
 
 Owner of the headless `mode: "code"` login on `POST /api/oauth/login`
-(`src/server/management/oauth-account-routes.ts`). The route summary lives in
+(`src/server/management/oauth-login-routes.ts`). The route summary lives in
 [GUI and management API](../gui-and-management-api.md); this page holds the contract.
 
 For hosts whose browser cannot reach the proxy's loopback callback (containers, remote servers,
