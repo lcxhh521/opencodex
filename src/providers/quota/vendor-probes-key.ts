@@ -39,6 +39,8 @@ import { fetchOllamaCloudQuota, parseOllamaCloudBalance, parseOllamaCloudQuota }
 export { fetchOllamaCloudQuota, parseOllamaCloudBalance, parseOllamaCloudQuota };
 import { fetchZaiQuota, parseZaiQuotaLimits } from './vendor-probes-zai';
 export { fetchZaiQuota, parseZaiQuotaLimits };
+import { fetchMinimaxQuota } from './vendor-probes-minimax';
+export { fetchMinimaxQuota };
 export async function quotaFetch(providerName: string, config: OcxProviderConfig, url: string, init: RequestInit): Promise<Response> {
   const egress = resolveProviderEgress({ providerName, provider: config, url });
   return configuredOutboundFetch(url, { ...init, ...providerEgressFetchInit(egress) });
@@ -60,7 +62,6 @@ const MISTRAL_BASE_URL = "https://api.mistral.ai";
 const CLINE_BASE_URL = "https://api.cline.bot";
 const ZAI_BASE_URL = "https://api.z.ai";
 export const ZAI_CN_BASE_URL = "https://open.bigmodel.cn";
-const MINIMAX_REMAINS_PATH = "/v1/api/openplatform/coding_plan/remains";
 const MOONSHOT_BASE_URL = "https://api.moonshot.ai/v1";
 const VENICE_BASE_URL = "https://api.venice.ai/api/v1";
 const SYNTHETIC_BASE_URL = "https://api.synthetic.new/v2";
@@ -195,7 +196,7 @@ export function isCanonicalZaiBaseUrl(baseUrl: string): boolean {
   return zaiQuotaMonitorHost(baseUrl) !== null;
 }
 
-function isCanonicalMinimaxBaseUrl(baseUrl: string): boolean {
+export function isCanonicalMinimaxBaseUrl(baseUrl: string): boolean {
   const normalized = normalizedBaseUrl(baseUrl);
   return normalized === "https://api.minimax.io/v1" || normalized === "https://api.minimaxi.com/v1";
 }
@@ -570,59 +571,6 @@ async function fetchClineQuota(provider: string, config: OcxProviderConfig): Pro
  * `GET https://ollama.com/api/usage` used to carry `limits.{session,weekly,monthly}.usage`
  * as normalized fractions but now returns only a request-count timeseries, so it is
  * kept as a fallback for older deployments.
- */
-async function fetchMinimaxQuota(provider: string, config: OcxProviderConfig): Promise<ProviderQuotaProbeResult> {
-  if (!isCanonicalMinimaxBaseUrl(config.baseUrl)) return null;
-  const apiKey = resolveProviderApiKey(config.apiKey)?.trim();
-  if (!apiKey) return null;
-  const cnHost = normalizedBaseUrl(config.baseUrl)?.startsWith("https://api.minimaxi.com");
-  const canonicalHost = cnHost ? "https://api.minimaxi.com" : "https://api.minimax.io";
-  const remainsUrl = `${canonicalHost}${MINIMAX_REMAINS_PATH}`;
-  const response = await quotaFetch(provider, config, remainsUrl, {
-    headers: { Accept: "application/json", Authorization: `Bearer ${apiKey}` },
-    redirect: "error",
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-  if (!response.ok) {
-    return response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429
-      ? TERMINAL_QUOTA_FAILURE
-      : null;
-  }
-  const body = asRecord(await readQuotaJson(response));
-  if (!body || asRecord(body.base_resp)?.status_code !== 0) return null;
-  const rows = Array.isArray(body.model_remains) ? body.model_remains : [];
-  const general = rows.map(asRecord).find(row => row?.model_name === "general");
-  if (!general) return null;
-  const customWindows: NonNullable<ProviderQuota["customWindows"]> = [];
-  const fiveHourRemaining = toFiniteNumber(general.current_interval_remaining_percent);
-  if (fiveHourRemaining !== undefined) {
-    const percent = normalizePercent(100 - fiveHourRemaining);
-    if (percent !== undefined) {
-      const resetAt = normalizeResetAt(general.end_time);
-      customWindows.push({ label: "Coding Plan 5-hour", percent, ...(resetAt ? { resetAt } : {}) });
-    }
-  }
-  if (general.current_weekly_status === 1) {
-    const weeklyRemaining = toFiniteNumber(general.current_weekly_remaining_percent);
-    if (weeklyRemaining !== undefined) {
-      const percent = normalizePercent(100 - weeklyRemaining);
-      if (percent !== undefined) {
-        const resetAt = normalizeResetAt(general.weekly_end_time);
-        customWindows.push({ label: "Coding Plan weekly", percent, ...(resetAt ? { resetAt } : {}) });
-      }
-    }
-  }
-  if (customWindows.length === 0) return null;
-  return report(provider, "minimax:token-plan-remains", {
-    customWindows,
-    updatedAt: Date.now(),
-  });
-}
-
-/**
- * Moonshot/Kimi `GET /v1/users/me/balance` — the account's available balance
- * (voucher + cash). Renders a single balance window against the sum of
- * voucher + cash when positive (there is no per-window rate limit to meter).
  */
 async function fetchMoonshotQuota(provider: string, config: OcxProviderConfig): Promise<ProviderQuotaProbeResult> {
   if (!isCanonicalMoonshotBaseUrl(config.baseUrl)) return null;
