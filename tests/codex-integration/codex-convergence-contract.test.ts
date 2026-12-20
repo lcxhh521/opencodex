@@ -627,45 +627,53 @@ test("a failure cause never carries message text, paths or identifiers (#1784)",
 });
 
 test("the route inventory retains every convergence path after separating subagent routes", () => {
-  const counts = Object.fromEntries([
-    ["provider-routes.ts", 8],
-    ["model-routes.ts", 17],
-    // The durable revision conflict converges the catalog for adopted combos.
-    ["combo-routes.ts", 3],
-    ["agent-settings-routes.ts", 1],
-    ["subagent-model-routes.ts", 1],
-  ].map(([file, expected]) => {
-    const source = readFileSync(repoPath("src", "server", "management", file as string), "utf8");
+  // Route splits moved these calls out of the original five files. The totals stay
+  // 8 provider writes, 17 model writes, 3 combo writes, and one each for the v2
+  // feature write and subagent models.
+  const entries: Array<[string, number, boolean]> = [
+    ["provider-routes.ts", 2, false],
+    ["provider-context-cap-routes.ts", 3, false],
+    ["provider-create-route.ts", 1, false],
+    ["provider-patch-route.ts", 1, false],
+    ["provider-replace-route.ts", 1, false],
+    ["model-routes.ts", 1, true],
+    ["model-visibility-routes.ts", 1, true],
+    ["model-selection-routes.ts", 3, true],
+    ["custom-model-routes.ts", 3, false],
+    ["model-alias-routes.ts", 4, false],
+    ["model-discovery-routes.ts", 3, false],
+    ["model-display-name-routes.ts", 1, false],
+    ["model-settings-route.ts", 1, false],
+    ["combo-routes.ts", 1, false],
+    ["combo-put-route.ts", 2, false],
+    ["v2-feature-put-route.ts", 1, false],
+    ["subagent-model-routes.ts", 1, false],
+  ];
+  const counts = Object.fromEntries(entries.map(([file, expected, helperFile]) => {
+    const source = readFileSync(repoPath("src", "server", "management", file), "utf8");
     const direct = source.match(/await convergeCodexCatalog\(\)/g)?.length ?? 0;
     const shared = source.match(/await convergeVisibleCatalogs\(\)/g)?.length ?? 0;
-    if (file === "model-routes.ts") {
-      const helper = source.slice(source.indexOf("const convergeVisibleCatalogs ="), source.indexOf('if (url.pathname ==='));
+    if (helperFile) {
+      const helper = source.slice(source.indexOf("const convergeVisibleCatalogs ="), source.indexOf("if (url.pathname ==="));
       expect(helper.match(/await convergeCodexCatalog\(\)/g)?.length).toBe(1);
-      expect(shared).toBe(5);
     }
-    const count = file === "model-routes.ts" ? direct - 1 + shared : direct;
-    expect(count).toBe(expected);
+    const count = helperFile ? direct - 1 + shared : direct;
+    expect(count, file).toBe(expected);
     expect(source).not.toContain("refreshCodexCatalogBestEffort");
     return [file, count];
   }));
-  expect(counts).toEqual({
-    "provider-routes.ts": 8,
-    "model-routes.ts": 17,
-    "combo-routes.ts": 3,
-    "agent-settings-routes.ts": 1,
-    "subagent-model-routes.ts": 1,
-  });
+  expect(counts).toEqual(Object.fromEntries(entries.map(([file, expected]) => [file, expected])));
 });
 
 test("model-discovery settings, acknowledgements and successful ACP refreshes converge the Codex catalog", () => {
-  const source = readFileSync(repoPath("src", "server", "management", "model-routes.ts"), "utf8");
+  const source = readFileSync(repoPath("src", "server", "management", "model-discovery-routes.ts"), "utf8");
   const settings = source.slice(source.indexOf('url.pathname === "/api/model-discovery" && req.method === "PUT"'), source.indexOf('url.pathname === "/api/model-discovery/acknowledge"'));
   // Sliced to the NEXT route rather than to /api/catalog: the alias routes (#2463) landed
   // between them, so a fixed far boundary would swallow their convergence calls and count
   // them as this route's.
   const refreshStart = source.indexOf('url.pathname === "/api/model-discovery/refresh"');
   const acknowledge = source.slice(source.indexOf('url.pathname === "/api/model-discovery/acknowledge"'), refreshStart);
-  const refresh = source.slice(refreshStart, source.indexOf('url.pathname === "/api/aliases"'));
+  const refresh = source.slice(refreshStart, source.indexOf("  return null;"));
   expect(refresh).toContain('adapter === "agy-acp" && discovery.status === "ok"');
   expect(refresh.match(/await convergeCodexCatalog\(\)/g)?.length).toBe(1);
   expect(settings.match(/await convergeCodexCatalog\(\)/g)?.length).toBe(1);
@@ -673,7 +681,7 @@ test("model-discovery settings, acknowledgements and successful ACP refreshes co
 });
 
 test("all four alias write routes converge the Codex catalog", () => {
-  const source = readFileSync(repoPath("src", "server", "management", "model-routes.ts"), "utf8");
+  const source = readFileSync(repoPath("src", "server", "management", "model-alias-routes.ts"), "utf8");
   // The fourth is the #7705 alias-template route: a template changes which aliases the catalog shows.
   for (const marker of ["providerAliasMatch && req.method", "aliasTemplateMatch && req.method", "modelAliasMatch && req.method", 'url.pathname === "/api/default-aliases"']) {
     const start = source.indexOf(marker);
@@ -694,7 +702,7 @@ test("all four alias write routes converge the Codex catalog", () => {
  */
 test("both model-preset write paths converge the Codex catalog", () => {
   const source = readFileSync(
-    repoPath("src", "server", "management", "model-routes.ts"),
+    repoPath("src", "server", "management", "model-selection-routes.ts"),
     "utf8",
   );
   const handlerStart = source.indexOf('url.pathname === "/api/model-presets" && req.method === "PUT"');
@@ -716,14 +724,14 @@ test("both model-preset write paths converge the Codex catalog", () => {
  */
 test("the per-model settings route converges the Codex catalog once", () => {
   const source = readFileSync(
-    repoPath("src", "server", "management", "model-routes.ts"),
+    repoPath("src", "server", "management", "model-settings-route.ts"),
     "utf8",
   );
   const handlerStart = source.indexOf('url.pathname === "/api/model-settings" && req.method === "PUT"');
   expect(handlerStart).toBeGreaterThan(-1);
   // Sliced to the next route check, as above: a fixed far boundary would swallow a later
   // route's convergence call and count it as this one's.
-  const handlerBody = source.slice(handlerStart, source.indexOf("url.pathname ===", handlerStart + 1));
+  const handlerBody = source.slice(handlerStart, source.indexOf("  return null;"));
   expect(handlerBody.match(/await convergeCodexCatalog\(\)/g)?.length).toBe(1);
   // An unchanged request must not converge: `changed: false` is the no-op answer, and the
   // convergence sits behind it rather than before the early return.
@@ -760,14 +768,11 @@ test("the attested reload route converges the Codex catalog like the other write
  */
 test("the atomic provider batch route converges the Codex catalog once", () => {
   const source = readFileSync(
-    repoPath("src", "server", "management", "provider-routes.ts"),
+    repoPath("src", "server", "management", "provider-replace-route.ts"),
     "utf8",
   );
   const handlerStart = source.indexOf('url.pathname === "/api/providers" && req.method === "PUT"');
   expect(handlerStart).toBeGreaterThan(-1);
-  const handlerBody = source.slice(handlerStart, source.indexOf(
-    'url.pathname === "/api/providers" && req.method === "POST"',
-    handlerStart + 1,
-  ));
+  const handlerBody = source.slice(handlerStart, source.indexOf("  return null;"));
   expect(handlerBody.match(/await convergeCodexCatalog\(\)/g)?.length).toBe(1);
 });
