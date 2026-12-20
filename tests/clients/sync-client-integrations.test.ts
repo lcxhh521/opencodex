@@ -46,10 +46,10 @@ describe("ocx sync fans out to enabled native clients and owned file integration
   });
 
   test("Codex runs before the clients that read its catalog, and a refused sync stops the fan-out", async () => {
-    const src = await Bun.file(new URL("../../src/server/management/config-routes.ts", import.meta.url)).text();
-    const routeStart = src.indexOf('url.pathname === "/api/sync"');
+    const src = await Bun.file(new URL("../../src/server/management/config-sync-route.ts", import.meta.url)).text();
+    const routeStart = src.indexOf("syncModelsToCodex");
     expect(routeStart).toBeGreaterThan(-1);
-    const route = src.slice(routeStart, routeStart + 1400);
+    const route = src.slice(routeStart);
 
     // Ordering is load-bearing: Grok and Desktop both read the catalog Codex writes.
     expect(route.indexOf("syncModelsToCodex")).toBeLessThan(route.indexOf("syncEnabledClientIntegrations"));
@@ -58,7 +58,7 @@ describe("ocx sync fans out to enabled native clients and owned file integration
   });
 
   test("each client is gated on its own toggle and its failure stays non-fatal", async () => {
-    const src = await Bun.file(new URL("../../src/server/management/config-routes.ts", import.meta.url)).text();
+    const src = await Bun.file(new URL("../../src/server/management/config-client-sync.ts", import.meta.url)).text();
     const start = src.indexOf("async function syncEnabledClientIntegrations");
     expect(start).toBeGreaterThan(-1);
     // The function ends at its own column-0 closing brace, whatever declaration follows it.
