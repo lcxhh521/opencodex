@@ -8,6 +8,7 @@ import { decideStartExitTeardown } from "../../../src/cli/dispatch";
 import { repoPath } from "../../helpers/repo-root";
 
 const CLI_SOURCE = readFileSync(repoPath("src", "cli", "index.ts"), "utf8");
+const STOP_UNLOCKED_SOURCE = readFileSync(repoPath("src", "cli", "stop-unlocked.ts"), "utf8");
 const ENSURE_SOURCE = readFileSync(repoPath("src", "cli", "ensure-desired-integrations.ts"), "utf8");
 const DISPATCH_SOURCE = readFileSync(repoPath("src", "cli", "dispatch.ts"), "utf8");
 // handleStop's restore helper lives beside it; its whole file is that one function.
@@ -24,6 +25,14 @@ function sliceFn(source: string, start: string, end: string): string {
   const to = source.indexOf(end, from);
   expect(to).toBeGreaterThan(from);
   return source.slice(from, to);
+}
+
+
+function stopProcedureSource(): string {
+  const wrapper = sliceFn(CLI_SOURCE, "async function handleStop(", "async function handleUninstall(");
+  const from = STOP_UNLOCKED_SOURCE.indexOf("export async function handleStopUnlocked(");
+  expect(from).toBeGreaterThan(-1);
+  return wrapper + STOP_UNLOCKED_SOURCE.slice(from);
 }
 
 // `src/cli/index.ts` runs its command switch on import, so the handlers cannot be called from a
@@ -109,7 +118,7 @@ describe("Grok fence lifecycle wiring", () => {
   });
 
   test("handleStop gates shared teardown on ownership but still reverts system env", () => {
-    const stopFn = sliceFn(CLI_SOURCE, "async function handleStop(", "async function handleUninstall(");
+    const stopFn = stopProcedureSource();
     const restoreFn = STOP_RESTORE_SOURCE;
 
     expect(stopFn).toContain("isServiceOwnershipError(err)");
@@ -129,7 +138,7 @@ describe("Grok fence lifecycle wiring", () => {
   });
 
   test("graceful stop skips caller restore only when the proxy performed it", () => {
-    const stopFn = sliceFn(CLI_SOURCE, "async function handleStop(", "async function handleUninstall(");
+    const stopFn = stopProcedureSource();
     expect(stopFn).toContain("const graceful = await stopProxy(pid, {");
     expect(stopFn).toContain("return graceful && !teardownNonce;");
     expect(stopFn).toContain("nativeRestoreHandledByProxy = await stopWithDeferral(pid);");
@@ -138,7 +147,7 @@ describe("Grok fence lifecycle wiring", () => {
 
   test("a refused Grok strip makes ocx stop fail instead of reporting success", () => {
     const restoreFn = STOP_RESTORE_SOURCE;
-    const stopFn = sliceFn(CLI_SOURCE, "async function handleStop(", "async function handleUninstall(");
+    const stopFn = stopProcedureSource();
     // A Grok strip failure is "other", never history-only: it points Grok at a dead proxy,
     // so an update must abort rather than proceed (#3008).
     expect(restoreFn).toContain("else if (!grok.ok) { other = true;");
@@ -147,7 +156,7 @@ describe("Grok fence lifecycle wiring", () => {
   });
 
   test("a refused proxy stop reports WHY, not just that it failed", () => {
-    const stopFn = sliceFn(CLI_SOURCE, "async function handleStop(", "async function handleUninstall(");
+    const stopFn = stopProcedureSource();
     // stopProxy throws the ownership refusal ("run the stop from that home"). A bare
     // `catch {}` on these call sites strands the operator on a generic failure line, whose
     // natural next move is a manual kill — the teardown the 409 guard exists to prevent.
@@ -175,7 +184,7 @@ describe("Grok fence lifecycle wiring", () => {
   });
 
   test("handleStop returns its outcome while both restart surfaces share the in-place lifecycle", () => {
-    const stopFn = sliceFn(CLI_SOURCE, "async function handleStop(", "async function handleUninstall(");
+    const stopFn = stopProcedureSource();
     // process.exit() inside handleStop would strand runTrayProxyRestart's start() half.
     expect(stopFn).toContain("process.exitCode = 1");
     // The structured outcome (the stop --json summary) keeps the old boolean as ok, so
@@ -194,7 +203,7 @@ describe("Grok fence lifecycle wiring", () => {
   });
 
   test("a stopped scheduler is verified across the respawn window before stop succeeds", () => {
-    const stopFn = sliceFn(CLI_SOURCE, "async function handleStop(", "async function handleUninstall(");
+    const stopFn = stopProcedureSource();
     // The `:loop` wrapper respawns after ~5s, so "stopped" alone is not a proven-down
     // proxy. An update that trusts it can start replacing files during the dead interval
     // (#3008). On Windows the window is Part B of the checked stop (#7771); its behavior is
@@ -210,7 +219,7 @@ describe("Grok fence lifecycle wiring", () => {
   });
 
   test("only a stop that can be respawned earns the respawn wait", () => {
-    const stopFn = sliceFn(CLI_SOURCE, "async function handleStop(", "async function handleUninstall(");
+    const stopFn = stopProcedureSource();
     const serviceSource = readFileSync(repoPath("src", "service", "orchestration.ts"), "utf8");
     // schtasks /end leaves the `cmd :loop` wrapper alive to respawn its child (#764).
     // launchd, systemd and WinSW are down when they report stopped, so charging them a
@@ -224,7 +233,7 @@ describe("Grok fence lifecycle wiring", () => {
   });
 
   test("ocx stop defers shared teardown so a respawn survivor keeps its config", () => {
-    const stopFn = sliceFn(CLI_SOURCE, "async function handleStop(", "async function handleUninstall(");
+    const stopFn = stopProcedureSource();
     const apiSource = readFileSync(repoPath("src", "server", "management-api.ts"), "utf8");
     const controlSource = readFileSync(repoPath("src", "lib", "process-control.ts"), "utf8");
     // POST /api/stop normally restores native Codex and strips the Grok fence itself. If
@@ -276,7 +285,7 @@ describe("Grok fence lifecycle wiring", () => {
   });
 
   test("an unconfirmed inherited obligation blocks the restore, it does not merely warn", () => {
-    const stopFn = sliceFn(CLI_SOURCE, "async function handleStop(", "async function handleUninstall(");
+    const stopFn = stopProcedureSource();
     // Finishing SOMEBODY ELSE's obligation needs a definitive "dead", not findLiveProxy's
     // null, which also covers a timeout and a listener that withholds /healthz. The first
     // attempt at this only logged a warning and then restored anyway, which is not a gate.
@@ -360,7 +369,7 @@ describe("Grok fence lifecycle wiring", () => {
 
   test("handleStop treats an incomplete native Codex restore as a stop failure", () => {
     const restoreFn = STOP_RESTORE_SOURCE;
-    const stopFn = sliceFn(CLI_SOURCE, "async function handleStop(", "async function handleUninstall(");
+    const stopFn = stopProcedureSource();
     // The success branch grew a body when a degraded restore had to report the provider
     // table it retained, so this pins the branch and its log separately rather than the
     // one-line shape they used to share.
@@ -481,7 +490,7 @@ describe("POST /api/stop teardown", () => {
     expect(partA("unverified-budget")).toBe("failed");
     expect(partA("stopped")).toBe("stopped");
     expect(partA("absent")).toBe("absent");
-    const stopFn = sliceFn(CLI_SOURCE, "async function handleStop(", "async function handleUninstall(");
+    const stopFn = stopProcedureSource();
     expect(stopFn).toContain('if (serviceStop === "state-unknown")');
     const unknownBranch = stopFn.slice(stopFn.indexOf('if (serviceStop === "state-unknown")'), stopFn.indexOf('if (serviceStop === "state-unknown")') + 700);
     expect(unknownBranch).toContain("stopFailed = true;");
