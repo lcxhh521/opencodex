@@ -55,6 +55,8 @@ import { parseAbliterationCredits, fetchAbliterationQuota, isCanonicalAbliterati
 export { parseAbliterationCredits, fetchAbliterationQuota, isCanonicalAbliterationBaseUrl };
 import { parseBf16AccountMe, fetchBf16Quota } from './vendor-probes-bf16';
 export { parseBf16AccountMe, fetchBf16Quota };
+import { fetchOpenRouterQuota } from './vendor-probes-openrouter';
+export { fetchOpenRouterQuota };
 export async function quotaFetch(providerName: string, config: OcxProviderConfig, url: string, init: RequestInit): Promise<Response> {
   const egress = resolveProviderEgress({ providerName, provider: config, url });
   return configuredOutboundFetch(url, { ...init, ...providerEgressFetchInit(egress) });
@@ -70,7 +72,7 @@ const KIMI_CODE_REGIONAL_BASE_URL = "https://api.kimi.ai/coding/v1";
 const A6API_BASE_URL = "https://api.a6api.com";
 const OPENCODE_GO_BASE_URL = "https://opencode.ai/zen/go/v1";
 const OPENCODE_GO_USAGE_URL = `${OPENCODE_GO_BASE_URL}/usage`;
-const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
+export const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 const DEEPSEEK_BASE_URL = "https://api.deepseek.com";
 const MISTRAL_BASE_URL = "https://api.mistral.ai";
 const CLINE_BASE_URL = "https://api.cline.bot";
@@ -93,7 +95,7 @@ function isCanonicalOpenCodeGoBaseUrl(baseUrl: string): boolean {
   return normalizedBaseUrl(baseUrl) === OPENCODE_GO_BASE_URL;
 }
 
-function isCanonicalOpenRouterBaseUrl(baseUrl: string): boolean {
+export function isCanonicalOpenRouterBaseUrl(baseUrl: string): boolean {
   const normalized = normalizedBaseUrl(baseUrl);
   return normalized === OPENROUTER_BASE_URL;
 }
@@ -390,56 +392,6 @@ async function fetchOpenCodeGoQuota(provider: string, config: OcxProviderConfig)
     updatedAt: Date.now(),
   };
   return keyReport(provider, "opencode-go:usage", quota, config, apiKey, quota);
-}
-
-/**
- * OpenRouter `GET /api/v1/key` — the key's own credit balance and optional
- * per-key spending cap. `limit` is the configured cap (absent = uncapped);
- * `usage` is lifetime spend; `limit_remaining` is what is left of the cap.
- * When no cap is set there is no hard limit to meter against, so no bar is
- * produced — the provider falls back to its documented reference.
- */
-async function fetchOpenRouterQuota(provider: string, config: OcxProviderConfig): Promise<ProviderQuotaProbeResult> {
-  // Never send a configured API key to a lookalike host or through a redirect.
-  if (!isCanonicalOpenRouterBaseUrl(config.baseUrl)) return null;
-  const apiKey = resolveProviderApiKey(config.apiKey)?.trim();
-  if (!apiKey) return null;
-  const response = await quotaFetch(provider, config, `${OPENROUTER_BASE_URL}/key`, {
-    headers: { Accept: "application/json", Authorization: `Bearer ${apiKey}` },
-    redirect: "error",
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-  if (!response.ok) {
-    return response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429
-      ? TERMINAL_QUOTA_FAILURE
-      : null;
-  }
-  const body = asRecord(await readQuotaJson(response));
-  const data = asRecord(body?.data) ?? body;
-  if (!data) return null;
-  const limit = toFiniteNumber(data.limit);
-  const limitRemaining = toFiniteNumber(data.limit_remaining);
-  const usage = toFiniteNumber(data.usage);
-  // A successful no-cap response is a DELIBERATE change, not a transient
-  // failure: the old capped row must be dropped, not preserved as last-good.
-  if (limit === undefined || limit <= 0) return TERMINAL_QUOTA_FAILURE;
-  // Prefer the authoritative remaining-cap value when present: `usage` is
-  // lifetime accumulated spend and overstates a reset or re-capped key.
-  const used = limitRemaining !== undefined
-    ? Math.max(0, limit - limitRemaining)
-    : usage !== undefined && usage >= 0 ? usage : undefined;
-  if (used === undefined) return null;
-  const percent = normalizePercent((used / limit) * 100);
-  if (percent === undefined) return null;
-  const remaining = Math.max(0, limit - used);
-  const label = `API credits ($${remaining.toFixed(2)} of $${limit.toFixed(2)} remaining)`;
-  // The per-key spending cap stops every request this credential can make, so the
-  // whole report is inference-wide routing evidence.
-  const quota: ProviderQuota = {
-    customWindows: [{ label, percent }],
-    updatedAt: Date.now(),
-  };
-  return keyReport(provider, "openrouter:key-info", quota, config, apiKey, quota);
 }
 
 /**
