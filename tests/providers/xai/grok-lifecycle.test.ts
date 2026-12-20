@@ -29,7 +29,7 @@ function sliceFn(source: string, start: string, end: string): string {
 
 
 function stopProcedureSource(): string {
-  const wrapper = sliceFn(CLI_SOURCE, "async function handleStop(", "async function handleUninstall(");
+  const wrapper = sliceFn(CLI_SOURCE, "async function handleStop(", "async function handleRecoverHistory(");
   const from = STOP_UNLOCKED_SOURCE.indexOf("export async function handleStopUnlocked(");
   expect(from).toBeGreaterThan(-1);
   return wrapper + STOP_UNLOCKED_SOURCE.slice(from);
