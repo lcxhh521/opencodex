@@ -122,28 +122,18 @@ import type { RequestMetricsRecorder } from "./request-metrics";
 import { requestBodyField, requestBodyLogField, type RequestBodyEntryField, type RequestBodyLogContext } from "./request-body-facts";
 import { clientDeliveryField } from "../usage/client-delivery";
 import type { ClientDeliveryEntryField, ClientDeliveryLogContext } from "./client-delivery";
-import type {
-  CacheDiagnosticDraft,
-  CacheDiagnosticFinalFacts,
-  PromptCacheKeySource,
-} from "../usage/cache-diagnostic";
-
-const CACHE_DIAGNOSTIC_HOOK = Symbol.for("opencodex.cache-diagnostic.v1");
-interface CacheDiagnosticHooks {
-  /** Whether inbound bodies are actually recorded; the hook is registered at import either way. */
-  enabled(): boolean;
-  observeInbound(body: unknown, headers: Headers, source: PromptCacheKeySource, admissionPrincipal?: string): CacheDiagnosticDraft;
-  rebind(body: unknown, draft: CacheDiagnosticDraft | undefined): void;
-  finalize(facts: CacheDiagnosticFinalFacts): void;
-}
-function cacheDiagnosticHooks(): CacheDiagnosticHooks | undefined {
-  return (globalThis as Record<symbol, CacheDiagnosticHooks | undefined>)[CACHE_DIAGNOSTIC_HOOK];
-}
-
-/** Whether the cache diagnostic recorder will record inbound bodies (`OPENCODEX_CACHE_DEBUG=1`). */
-export function cacheDiagnosticsObserving(): boolean {
-  return cacheDiagnosticHooks()?.enabled() === true;
-}
+import {
+  cacheDiagnosticsObserving,
+  finalizeCacheDiagnostic,
+  observeCacheDiagnosticInbound,
+  rebindCacheDiagnosticBody,
+} from "./request-log-cache-diagnostic";
+export {
+  cacheDiagnosticsObserving,
+  observeCacheDiagnosticInbound,
+  rebindCacheDiagnosticBody,
+};
+import type { CacheDiagnosticDraft } from "../usage/cache-diagnostic";
 
 export interface RequestLogContext extends DaybreakProgramFields, UpstreamErrorDiagnostics, LinkRequestLogCarrier, RequestBodyLogContext, CommittedComboLogFields, InferenceProviderFields, ClientDeliveryLogContext {
   model: string;
@@ -338,25 +328,6 @@ export interface RequestLogContext extends DaybreakProgramFields, UpstreamErrorD
   /** Opt-in shadow evidence, normalized again at the logging boundary. */
   claudeCompatibility?: PersistedClaudeCompatibilityLog;
   sessionInspectorTurnId?: string;
-}
-
-export function observeCacheDiagnosticInbound(
-  logCtx: RequestLogContext,
-  body: unknown,
-  headers: Headers,
-  source: PromptCacheKeySource,
-  admissionPrincipal?: string,
-): void {
-  const draft = cacheDiagnosticHooks()?.observeInbound(body, headers, source, admissionPrincipal);
-  if (draft) logCtx.cacheDiagnosticDraft = draft;
-}
-
-/** Alias a rebuilt form of the request body to the request's diagnostic draft. */
-export function rebindCacheDiagnosticBody(
-  body: unknown,
-  draft: CacheDiagnosticDraft | undefined,
-): void {
-  cacheDiagnosticHooks()?.rebind(body, draft);
 }
 
 export interface RequestLogEntry extends DaybreakProgramFields, UpstreamErrorDiagnostics, LinkRequestLogCarrier, RequestBodyEntryField, InferenceProviderFields, ClientDeliveryEntryField {
@@ -1385,7 +1356,7 @@ function writeFinalRequestLog(
   });
   const logicalRequestId = logCtx.logicalRequestId ?? logCtx.executionBudget?.logicalRequestId;
   const normalizedCacheValue = loggedUsage?.cacheReadInputTokens ?? loggedUsage?.cachedInputTokens;
-  cacheDiagnosticHooks()?.finalize({
+  finalizeCacheDiagnostic({
     requestId,
     ...(isLogicalRequestId(logicalRequestId) ? { logicalRequestId } : {}),
     protocol: logCtx.inboundProtocol ?? "responses",
