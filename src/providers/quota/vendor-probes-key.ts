@@ -47,6 +47,8 @@ import { fetchVeniceQuota } from './vendor-probes-venice';
 export { fetchVeniceQuota };
 import { fetchSyntheticQuota } from './vendor-probes-synthetic';
 export { fetchSyntheticQuota };
+import { fetchDeepInfraQuota } from './vendor-probes-deepinfra';
+export { fetchDeepInfraQuota };
 export async function quotaFetch(providerName: string, config: OcxProviderConfig, url: string, init: RequestInit): Promise<Response> {
   const egress = resolveProviderEgress({ providerName, provider: config, url });
   return configuredOutboundFetch(url, { ...init, ...providerEgressFetchInit(egress) });
@@ -71,7 +73,7 @@ export const ZAI_CN_BASE_URL = "https://open.bigmodel.cn";
 export const MOONSHOT_BASE_URL = "https://api.moonshot.ai/v1";
 export const VENICE_BASE_URL = "https://api.venice.ai/api/v1";
 export const SYNTHETIC_BASE_URL = "https://api.synthetic.new/v2";
-const DEEPINFRA_BASE_URL = "https://api.deepinfra.com";
+export const DEEPINFRA_BASE_URL = "https://api.deepinfra.com";
 const NEURALWATT_BASE_URL = "https://api.neuralwatt.com/v1";
 const ABLITERATION_BASE_URL = "https://api.abliteration.ai";
 const ABLITERATION_CREDITS_URL = `${ABLITERATION_BASE_URL}/v1/credits`;
@@ -221,7 +223,7 @@ export function isCanonicalSyntheticBaseUrl(baseUrl: string): boolean {
   return normalized === SYNTHETIC_BASE_URL || normalized === "https://api.synthetic.new/openai/v1";
 }
 
-function isCanonicalDeepInfraBaseUrl(baseUrl: string): boolean {
+export function isCanonicalDeepInfraBaseUrl(baseUrl: string): boolean {
   const normalized = normalizedBaseUrl(baseUrl);
   return normalized === DEEPINFRA_BASE_URL || normalized === `${DEEPINFRA_BASE_URL}/v1/openai`;
 }
@@ -564,49 +566,6 @@ async function fetchClineQuota(provider: string, config: OcxProviderConfig): Pro
     }
   }
   return windows > 0 ? keyReport(provider, "cline:plan-usage-limits", quota, config, apiKey, quota) : null;
-}
-
-/**
- * DeepInfra `GET /payment/checklist?compute_owed=true` — prepaid balance,
- * recent spend, spending limit, and suspension state. Renders a balance
- * window (prepaid funds are a negative `stripe_balance` → positive available).
- */
-async function fetchDeepInfraQuota(provider: string, config: OcxProviderConfig): Promise<ProviderQuotaProbeResult> {
-  if (!isCanonicalDeepInfraBaseUrl(config.baseUrl)) return null;
-  const apiKey = resolveProviderApiKey(config.apiKey)?.trim();
-  if (!apiKey) return null;
-  const response = await quotaFetch(provider, config, `${DEEPINFRA_BASE_URL}/payment/checklist?compute_owed=true`, {
-    headers: { Accept: "application/json", Authorization: `Bearer ${apiKey}` },
-    redirect: "error",
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-  if (!response.ok) {
-    return response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429
-      ? TERMINAL_QUOTA_FAILURE
-      : null;
-  }
-  const body = asRecord(await readQuotaJson(response));
-  const data = asRecord(body?.data) ?? body;
-  if (!data) return null;
-  const stripeBalance = toFiniteNumber(data.stripe_balance);
-  const spendLimit = toFiniteNumber(data.spending_limit);
-  const total = toFiniteNumber(data.total_amount_due);
-  if (stripeBalance === undefined) return null;
-  // Prepaid funds are negative; a positive value is money owed.
-  const available = stripeBalance < 0 ? -stripeBalance : 0;
-  if (spendLimit !== undefined && spendLimit > 0) {
-    const spent = total !== undefined && total > 0 ? total : Math.max(0, spendLimit - available);
-    const percent = normalizePercent((spent / spendLimit) * 100);
-    if (percent === undefined) return null;
-    return report(provider, "deepinfra:billing-checklist", {
-      customWindows: [{ label: `Billing cycle spend ($${spent.toFixed(2)} of $${spendLimit.toFixed(2)})`, percent }],
-      updatedAt: Date.now(),
-    });
-  }
-  return report(provider, "deepinfra:billing-checklist", {
-    customWindows: [{ label: `Prepaid balance ($${available.toFixed(2)})`, percent: 0 }],
-    updatedAt: Date.now(),
-  });
 }
 
 /**
