@@ -314,7 +314,7 @@ describe("management route registry reconciliation", () => {
 
   test("data-key reveal is declared as a dashboard-session-only read", () => {
     expect(MANAGEMENT_ROUTES.find(route => route.method === "POST" && route.path === "/api/keys/reveal"))
-      .toMatchObject({ module: "server/management/provider-key-routes", mutates: false, exempt: { reason: "session-only" } });
+      .toMatchObject({ module: "server/management/api-key-routes", mutates: false, exempt: { reason: "session-only" } });
   });
 
   test("the constant-backed Hermes profile list is explicitly declared", () => {
@@ -541,6 +541,21 @@ describe("management route registry reconciliation", () => {
       ].join("\n"));
       expect(distinctRoutes(scanRoutes(working)).unresolved.map(r => r.path))
         .toEqual(["/api/probe/not-delegated"]);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("a static import that returns the child handler is not a second route", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "ocx-route-static-delegation-"));
+    const parent = join(tempDir, "parent-route.ts");
+    const child = join(tempDir, "child-route.ts");
+    try {
+      writeFileSync(child, "export function handleChild(ctx: any): Response | null {\n  if (ctx.url.pathname === \"/api/probe/static\" && ctx.req.method === \"PUT\") return null;\n  return null;\n}");
+      writeFileSync(parent, "import { handleChild } from \"./child-route\";\nexport async function handleProbe(ctx: any): Promise<Response | null> {\n  const { url, req } = ctx;\n  if (url.pathname === \"/api/probe/static\" && req.method === \"PUT\") {\n    return handleChild(ctx);\n  }\n  if (url.pathname === \"/api/probe/local\" && req.method === \"GET\") {\n    return handleLocal(ctx);\n  }\n  return null;\n}\nfunction handleLocal(_ctx: any): Response | null { return null; }");
+      expect(distinctRoutes(scanRoutes(parent)).pairs).toEqual(["GET /api/probe/local"]);
+      expect(distinctRoutes(scanRoutes(parent)).unresolved).toEqual([]);
+      expect(distinctRoutes(scanRoutes(child)).pairs).toEqual(["PUT /api/probe/static"]);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
