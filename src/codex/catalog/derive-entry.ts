@@ -30,7 +30,7 @@ import { OCX_NATIVE_SOURCE_PRIORITY_FIELD } from "./native-priority";
 import { applyRoutedDescription } from "./ownership";
 import { applyRoutedCatalogDefaults } from "./routed-defaults";
 import type { RoutedCatalogDefaults } from "../../config/schema/routed-catalog-defaults";
-import { applyRoutedPersistentLevel } from "./persistent-reasoning";
+import { applyRoutedClientCapabilities } from "./routed-client-capabilities";
 
 export function finishUpstreamNativeEntry(clone: RawEntry, priority: number, contextCap?: NativeContextLimitsInput): RawEntry {
   if (priority !== 9) clone.priority = priority;
@@ -188,8 +188,12 @@ export function deriveEntry(
       }
       if (model) applyCatalogMetadata(e, model.provider, model.id, model.contextCap);
       applyCatalogModelMetadata(e, model, preserveExact);
-      if (model && model.provider !== COMBO_NAMESPACE && !codexForwardNativeCapabilityAlias && !preserveExactReasoning && !preservePinnedNativeCustomReasoning(model)) {
-        applyRoutedPersistentLevel(e, model.id);
+      if (model) {
+        applyRoutedClientCapabilities(e, model, {
+          preserveExactReasoning,
+          forwardAlias: codexForwardNativeCapabilityAlias !== null,
+          pinnedNativeCustom: preservePinnedNativeCustomReasoning(model),
+        });
       }
       if (model?.catalogKind) e.opencodex_catalog_kind = model.catalogKind;
       // Additive only. `visibility` is untouched: an inactive row must still be OFFERED, which is
@@ -246,8 +250,12 @@ export function deriveEntry(
   }
   if (model && isRouted) applyCatalogMetadata(entry, model.provider, model.id, model.contextCap);
   applyCatalogModelMetadata(entry, model, preserveExact);
-  if (model && model.provider !== COMBO_NAMESPACE && !model.codexForwardNativeCapabilityAlias && !preserveExactReasoning && !preservePinnedNativeCustomReasoning(model)) {
-    applyRoutedPersistentLevel(entry, model.id);
+  if (model) {
+    applyRoutedClientCapabilities(entry, model, {
+      preserveExactReasoning,
+      forwardAlias: model.codexForwardNativeCapabilityAlias === true,
+      pinnedNativeCustom: preservePinnedNativeCustomReasoning(model),
+    });
   }
   if (model?.catalogKind) entry.opencodex_catalog_kind = model.catalogKind;
   // Same additive stamp as the templated path above. A routed row that reaches the no-template
