@@ -59,6 +59,8 @@ import { fetchOpenRouterQuota } from './vendor-probes-openrouter';
 export { fetchOpenRouterQuota };
 import { fetchDeepSeekQuota } from './vendor-probes-deepseek';
 export { fetchDeepSeekQuota };
+import { fetchClineQuota } from './vendor-probes-cline';
+export { fetchClineQuota };
 export async function quotaFetch(providerName: string, config: OcxProviderConfig, url: string, init: RequestInit): Promise<Response> {
   const egress = resolveProviderEgress({ providerName, provider: config, url });
   return configuredOutboundFetch(url, { ...init, ...providerEgressFetchInit(egress) });
@@ -77,7 +79,7 @@ const OPENCODE_GO_USAGE_URL = `${OPENCODE_GO_BASE_URL}/usage`;
 export const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 export const DEEPSEEK_BASE_URL = "https://api.deepseek.com";
 const MISTRAL_BASE_URL = "https://api.mistral.ai";
-const CLINE_BASE_URL = "https://api.cline.bot";
+export const CLINE_BASE_URL = "https://api.cline.bot";
 const ZAI_BASE_URL = "https://api.z.ai";
 export const ZAI_CN_BASE_URL = "https://open.bigmodel.cn";
 export const MOONSHOT_BASE_URL = "https://api.moonshot.ai/v1";
@@ -175,7 +177,7 @@ async function fetchMistralQuota(provider: string, config: OcxProviderConfig): P
   return keyReport(provider, "mistral:budget", markDisplayOnlyQuota(quota), config, apiKey, undefined, { bindCredential: true });
 }
 
-function isCanonicalClineBaseUrl(baseUrl: string): boolean {
+export function isCanonicalClineBaseUrl(baseUrl: string): boolean {
   const normalized = normalizedBaseUrl(baseUrl);
   return normalized === CLINE_BASE_URL || normalized === `${CLINE_BASE_URL}/api/v1`;
 }
@@ -394,58 +396,6 @@ async function fetchOpenCodeGoQuota(provider: string, config: OcxProviderConfig)
     updatedAt: Date.now(),
   };
   return keyReport(provider, "opencode-go:usage", quota, config, apiKey, quota);
-}
-
-/**
- * ClinePass `GET /api/v1/users/me/plan/usage-limits` — the subscription's
- * rolling five-hour, weekly, and monthly utilization, matching the existing
- * ProviderQuota windows directly. The endpoint 404s (or returns a null plan)
- * for accounts without an active ClinePass, which is a no-report, not an error.
- */
-async function fetchClineQuota(provider: string, config: OcxProviderConfig): Promise<ProviderQuotaProbeResult> {
-  if (!isCanonicalClineBaseUrl(config.baseUrl)) return null;
-  const apiKey = resolveProviderApiKey(config.apiKey)?.trim();
-  if (!apiKey) return null;
-  const response = await quotaFetch(provider, config, `${CLINE_BASE_URL}/api/v1/users/me/plan/usage-limits`, {
-    headers: { Accept: "application/json", Authorization: `Bearer ${apiKey}` },
-    redirect: "error",
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-  if (!response.ok) {
-    // 404 = no active plan; a plain "no plan" is a no-report, everything else
-    // 4xx (except 408/429) is a credential/contract problem.
-    if (response.status === 404) return null;
-    return response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429
-      ? TERMINAL_QUOTA_FAILURE
-      : null;
-  }
-  const body = asRecord(await readQuotaJson(response));
-  const data = asRecord(body?.data) ?? body;
-  const limits = Array.isArray(data?.limits) ? data.limits : null;
-  if (!limits) return null;
-  const quota: ProviderQuota = { updatedAt: Date.now() };
-  let windows = 0;
-  for (const raw of limits) {
-    const row = asRecord(raw);
-    if (!row) continue;
-    const percent = normalizePercent(row.percentUsed);
-    if (percent === undefined) continue;
-    const resetAt = normalizeResetAt(row.resetsAt);
-    if (row.type === "five_hour") {
-      quota.fiveHourPercent = percent;
-      if (resetAt !== undefined) quota.fiveHourResetAt = resetAt;
-      windows += 1;
-    } else if (row.type === "weekly") {
-      quota.weeklyPercent = percent;
-      if (resetAt !== undefined) quota.weeklyResetAt = resetAt;
-      windows += 1;
-    } else if (row.type === "monthly") {
-      quota.monthlyPercent = percent;
-      if (resetAt !== undefined) quota.monthlyResetAt = resetAt;
-      windows += 1;
-    }
-  }
-  return windows > 0 ? keyReport(provider, "cline:plan-usage-limits", quota, config, apiKey, quota) : null;
 }
 
 function quotaResetAt(row: Record<string, unknown>): number | undefined {
