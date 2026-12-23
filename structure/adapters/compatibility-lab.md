@@ -175,7 +175,7 @@ OS-held SQLite write transaction (`BEGIN IMMEDIATE`, `busy_timeout=0`) on
 `lab/public-evidence-mutation.sqlite`, outside the community cache, the same primitive as the
 config mutation lock. A second holder is a fail-fast condition: the caller receives
 `PublicEvidenceValidationError` code `community_cache_busy` without running the protected work, and
-`src/server/management/lab-public-routes.ts` maps that code to HTTP 503 with `Retry-After: 1`. Other
+`src/server/management/lab-routes.ts` maps that code to HTTP 503 with `Retry-After: 1`. Other
 public-evidence validation failures stay 400. Closing the handle, including at process exit or
 crash, releases the lock, so there is no stale-owner recovery and no step renames or removes another
 process's lock state. A lock path that is not a single-link regular file fails closed. The lock

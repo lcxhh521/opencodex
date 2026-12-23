@@ -335,10 +335,7 @@ test("a catalog failure refuses and writes nothing", async () => {
 });
 
 test("the route never calls syncGrokConfig, and the inspector never re-implements the parser", () => {
-  const routeSource = [
-    readFileSync(repoPath("src/server/management/native-integration-routes.ts"), "utf8"),
-    readFileSync(repoPath("src/server/management/grok-native-toggle.ts"), "utf8"),
-  ].join("\n");
+  const routeSource = readFileSync(repoPath("src/server/management/native-integration-routes.ts"), "utf8");
   // Comments may NAME the wrapper (they explain why it is bypassed); what must
   // not exist is an import of it or a call to it.
   expect(routeSource).not.toMatch(/import\s*\{[^}]*syncGrokConfig/);
@@ -503,10 +500,7 @@ test("a second concurrent PUT gets 409 config_busy and writes nothing", async ()
 test("no journal row and no snapshot exist for this toggle", () => {
   // The module must not touch the file-client bookkeeping at all — a static
   // check that the imports were never widened (012 §OUT).
-  const routeSource = [
-    readFileSync(repoPath("src/server/management/native-integration-routes.ts"), "utf8"),
-    readFileSync(repoPath("src/server/management/grok-native-toggle.ts"), "utf8"),
-  ].join("\n");
+  const routeSource = readFileSync(repoPath("src/server/management/native-integration-routes.ts"), "utf8");
   expect(routeSource).not.toMatch(/import[^;]*integrations\/(journal|store|writer)/);
 });
 

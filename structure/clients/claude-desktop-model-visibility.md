@@ -45,7 +45,7 @@ with an empty static list has no usable picker. The management API refuses to sa
 
 ## Persistence and the dashboard
 
-`PUT /api/claude-desktop` (`src/server/management/claude-desktop-agent-routes.ts`) accepts `visibility`
+`PUT /api/claude-desktop` (`src/server/management/agent-settings-routes.ts`) accepts `visibility`
 alongside `profile`. An absent field keeps the
 stored selection, `null` clears it, and an object replaces it. The selection is written in the
 same field-scoped config mutation as the profile. A supplied replacement or clear compares the

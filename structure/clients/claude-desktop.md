@@ -126,7 +126,7 @@ Surfaces: `ocx claude desktop apply [--first-party|--gateway]` in `src/cli/claud
 `ocx claude config set --first-party on|off` and the Claude Code page switch control the CLI intent; `ocx ensure` refreshes a stale or absent env while it is on.
 `POST /api/claude-desktop/apply` with `mode` ∈ `first-party|gateway|static|hybrid|discovery` and
 `GET /api/claude-desktop/status` (`mode`, `riskWarning`, `firstParty.{applied,stale,interceptEnabled,interceptRunning,proxyPort,caCertPath}`)
-in `src/server/management/claude-desktop-agent-routes.ts`; the native toggle in
+in `src/server/management/agent-settings-routes.ts`; the native toggle in
 `src/server/management/native-integration-routes.ts` applies the resolved mode on enable. Successful toggles with unsaved state return `reason: "first_party_mode_unsaved"` (mode marker) or `reason: "gateway_state_unsaved"` (mode and profile fingerprint); Connect re-apply warns and refreshes observed status. Managed
 Windows policy health only applies in gateway mode, because first-party never touches Desktop's own
 configuration. Ordinary Chat-tab traffic is out of scope for both modes.
@@ -455,7 +455,7 @@ skip outcome is reported. Provider-change auto-apply requires a present profile 
 generic diagnostic when the same comparison declines its marker. Default-family key order
 does not change desired content; the comparison uses each family's selected route.
 
-The profile PUT in `src/server/management/claude-desktop-agent-routes.ts` validates against a
+The profile PUT in `src/server/management/agent-settings-routes.ts` validates against a
 persisted profile snapshot and commits only `claudeCode.desktopProfile` under the config
 mutation lock. Client marker fields are discarded. Unchanged desired content keeps the
 latest persisted marker, including one committed while the PUT awaited model discovery;
