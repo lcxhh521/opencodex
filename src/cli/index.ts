@@ -40,11 +40,13 @@ import {
 // helpers, not part of the injection surface, and `inject.ts` sits under a size cap that
 // exists to stop it collecting exactly this kind of passthrough.
 import { readOcxProviderTableBlock } from "../codex/inject/remove";
-import { stripGrokConfig } from "../grok/inject";
 import {
-  completeUpdateTeardownHandover,
-  forgetUpdateTeardownHandover,
-} from "../update/teardown-handover";
+  describeRetainedCodexProviderTable,
+  type RetainedCodexProviderTable,
+} from "../codex/inject/restore";
+import { stripGrokConfig } from "../grok/inject";
+import { STOP_HISTORY_DEFERRED_EXIT_CODE, STOP_HISTORY_INCOMPLETE_EXIT_CODE, STOP_TEARDOWN_HANDED_OVER_EXIT_CODE } from "../update/stop-contract.mjs";
+import { announceStopHandover, completeUpdateTeardownHandover, forgetUpdateTeardownHandover, stopHandsTeardownOver, updateTeardownHandoverRequested } from "../update/teardown-handover";
 import {
   describeHistoryJobFailure,
   resolveCodexHistoryJobTarget,
@@ -71,6 +73,16 @@ import {
   writeRuntimePort,
 } from "../config/process-state";
 import { describeTrackedRuntimeTarget } from "../config/tracked-runtime-inspection";
+import {
+  claimPendingTeardown,
+  clearPendingTeardown,
+  isPendingTeardownAbandoned,
+  listPendingTeardowns,
+  pendingTeardownPathFor,
+  pendingTeardownOutstanding,
+  pendingTeardownsAreExactly,
+  quarantinePendingTeardown,
+} from "../config/pending-teardown";
 import { collectStatus, detectMissingCodexCatalogPath, hubStatusLines, missingCodexCatalogLines, remoteHubBannerLine, remoteHubStatusLines, runtimeSupervisorLine, statusDeadProxyLines, statusProxyUp, statusUnusedProxyLines } from "./status";
 import { stopUninstallProxy } from "./uninstall-stop";
 import { captureUninstallEndpointProof, endpointsToProve, respawnWindowRequired, sharedTeardownAuthorized, uninstallServiceRemoval, type UninstallObservation } from "./uninstall-plan";
@@ -97,6 +109,7 @@ import { probeOwnerPastRestartParent, takeRestartHandoffMarkers } from "./restar
 import { AuxiliaryListenerBindError, findAvailablePort, isAddrInUse, PortUnavailableError, shouldPersistSelectedPort, waitForPortAvailable } from "../server/ports";
 import {
   findLiveProxy,
+  proveLiveProxyOwnedByHome,
   probeEndpointLiveness,
   probeHostname,
   probePortOwner,
@@ -108,36 +121,24 @@ import { isApiAuthRequired } from "../server/auth-cors";
 import { runReady, type ReadyArgs } from "./ready";
 import { runResolve, type ResolveArgs, type ResolveJson } from "./resolve";
 import {
+  approvalChanged,
+  guardFinalStopSummary,
+  managerStillActive,
   runApprovedStop,
+  runGuardedManagerStep,
+  settleApprovedTarget,
   type GuardedStopSnapshot,
   type StopApproval,
 } from "./stop-approval";
-import { handleStopUnlocked, reportRetainedCodexProviderTable } from "./stop-unlocked";
-import {
-  inspectGuardedTarget,
-  stopServiceForUninstall,
-  verifyUninstallStopWindow,
-  windowsPartAFailureMessage,
-  windowsPartAReceiptRecord,
-  windowsPartBOwnsPortWait,
-} from "./stop-windows-checked";
+import { summarizeStopRun, type StopOutcome, type StopRunRecord } from "./stop-report";
+import { confirmGuardedFreed, inspectGuardedTarget, noServiceStop, observeGuardedStopped, orphanDiscoveryCap, stopGuardedManager, stopServiceForOcxStop, stopServiceForUninstall, stopWindowFailed, verifyUninstallStopWindow, windowsChildStopHeld, windowsPartAFailureMessage, windowsPartAHeldUnchanged, windowsPartAHolds, windowsPartAReceiptRecord, windowsPartBDue, windowsPartBOwnsPortWait, windowsStopRequiresReceipt } from "./stop-windows-checked";
 import { runCli } from "./root";
-import {
-  isProcessAlive,
-  stopProxy,
-} from "../lib/process-control";
+import { isProcessAlive, ProxyOwnershipRefusedError, refusalNextStep, stopProxy } from "../lib/process-control";
 import { startupDataPlaneToken } from "../lib/service-secrets";
-import {
-  assertNotAdminToken,
-  diagnoseService,
-  serviceCommand,
-  serviceEnvironmentOwnedHere,
-  serviceStartableFromTray,
-  serviceStatePaths,
-  uninstallServiceDetailed,
-} from "../service";
+import { assertNotAdminToken, diagnoseService, isServiceOwnershipError, serviceCommand, serviceEnvironmentOwnedHere, serviceStartableFromTray, serviceStatePaths, serviceStatusSummary, uninstallServiceIfInstalled, uninstallServiceDetailed } from "../service";
 import { completeWindowsServiceStopReceipt } from "../service/cli-windows-stop";
-import { acquireOwnershipMutationLease } from "../service/ownership-mutation-lease.mjs";
+import { acquireHomeMutationLease, acquireOwnershipMutationLease } from "../service/home-mutation-lease";
+import { formatStartupRoutingDetail, startupHealthSummary } from "../codex/autostart-health";
 import { injectSystemEnv, reconcileShellHook, revertSystemEnv, uninstallShellHook } from "../server/system-env";
 import { startTokenGuardian } from "../oauth/token-guardian";
 import { startHistoryMigrationGuardian } from "../codex/history-migration-guardian";
@@ -149,18 +150,8 @@ import {
   StartOwnershipRollbackUncertainError,
 } from "./start-ownership-publication";
 import { syncModelsToCodex } from "../codex/sync";
-import {
-  localClientSkipReason,
-  shouldSyncGrokOnStart,
-  syncCodexOnStartIfEnabled,
-} from "../codex/desired-state";
-import {
-  honorSiblingMarker,
-  markSiblingStart,
-  siblingOfLivePort,
-  siblingRuntimeField,
-  withoutSiblingMarker,
-} from "../codex/sibling-start";
+import { localClientSkipReason, shouldSyncCodexOnStart, shouldSyncGrokOnStart, syncCodexOnStartIfEnabled } from "../codex/desired-state";
+import { honorSiblingMarker, markSiblingStart, siblingOfLivePort, siblingRuntimeField, siblingStopFoundOwner, withoutSiblingMarker } from "../codex/sibling-start";
 import { consumeSiblingHandoff } from "../codex/sibling-handoff";
 import {
   reconcileClientStartupBeforeReady,
@@ -180,7 +171,7 @@ import { uninstallPrivilegeRefusal } from "../lib/config-ownership";
 import { withProcessRuntimeProvenance } from "../lib/bun-runtime";
 import { startArgv } from "../lib/self-launch-argv";
 import { initializeNodeLauncherContext } from "./launcher-context";
-import { preserveConnectedClientRoutingOnExit } from "./stop-restore";
+import { abandonedTeardownProbeOncePerEndpoint, assertConnectedClientStopSupported, classifyStopRole, clearRestoredStopReceipts, configuredStopEndpoint, connectedClientStopSkipLine, inheritedTeardownProbeCount, isRegisteredServiceStopTarget, notOwnedTeardownIsAcceptable, preflightConnectedClientStop, preserveConnectedClientRoutingOnExit, proveStandaloneStopRecord, restoreBoundaryOwnership, restoreSharedClientStateAfterStop, settleUnrestoredStopBoundary, stopOwnershipRefused, unclassifiedStopTarget, unsupportedConnectedStop, verifyConnectedStopTarget, type LinkStopPreflight, type StopTargetProof } from "./stop-restore";
 import { stopRestoreWriteGuard } from "./stop-restore-guard";
 import { startConnectedClientWithOwnershipFence } from "./client-start-fence";
 import { recoverStartJournalAfterOwnerRecheck, recoverStartStateUnderOwnershipLease } from "./start-owner-fence";
@@ -199,6 +190,12 @@ function reportShellHookFailure(result: { state: "installed" | "absent" | "faile
   if (result.state !== "failed") return;
   console.warn(`   Claude shell hook not reconciled${result.reason ? `: ${result.reason}` : ""}`);
   console.warn("   Check ~/.zshrc for the '# opencodex claude-env hook' block.");
+}
+
+function reportRetainedCodexProviderTable(retained: RetainedCodexProviderTable): void {
+  console.log(`   ${describeRetainedCodexProviderTable(retained)}`);
+  console.log("   Retained config lines:");
+  for (const line of retained.lines) console.log(`      ${line}`);
 }
 
 async function refreshOwnedRaycastCatalog(
@@ -457,7 +454,7 @@ async function handleStart(options: { block?: boolean } = {}) {
   owner.live = await releaseStaleServiceOwner(owner.live, { ...restartParent, supervised: supervisedServiceChild }); // stale-proxy-takeover.ts
   if (!owner.live) siblingStart = await recoverStartStateUnderOwnershipLease({
     supervised: supervisedServiceChild,
-    acquireLease: () => acquireOwnershipMutationLease(serviceStatePaths()),
+    acquireLease: acquireHomeMutationLease,
     decide: () => serviceChildOwnershipDecisionForClassifiedChild(supervisedServiceChild),
     stayOut: refusal => { console.error("❌ " + refusal); process.exit(serviceStayOutExitCode()); },
     recover: () => recoverStartJournalAfterOwnerRecheck(owner, siblingStart),
@@ -528,7 +525,7 @@ async function handleStart(options: { block?: boolean } = {}) {
   let boundStart: BoundStart;
   try {
     boundStart = await bindAndPublishStartOwnership({
-      acquireLease: () => acquireOwnershipMutationLease(serviceStatePaths()),
+      acquireLease: acquireHomeMutationLease,
       bind: async () => {
         const leasedChildOwnership = serviceChildOwnershipDecisionForClassifiedChild(supervisedServiceChild);
         if (leasedChildOwnership.kind === "stay-out") {
@@ -631,7 +628,7 @@ async function handleStart(options: { block?: boolean } = {}) {
   const { drainAndShutdown, isRecyclingForExit, noteExplicitShutdownRequested } = serverModule;
   markDelegatedServiceReady();
   // Register the relaunch command the service-child deferral consults on a later takeover.
-  recordServingRuntime({ command: currentServingCommand(), version: packageVersion(), servedAt: new Date().toISOString() });
+  recordServingRuntime({ command: currentServingCommand(), version: packageVersion(), servedAt: new Date().toISOString(), readsCompressedUsage: true });
   // Records are visible now; background work may observe this runtime without a gap.
   scheduleCatalogPrewarm();
   installCrashGuards();
@@ -674,7 +671,7 @@ async function handleStart(options: { block?: boolean } = {}) {
     if (teardown.restoreNativeCodex) {
       try {
         if (!codexHomeIsAbsent(getCodexHome())) {
-          const restored = restoreNativeCodex({ withWriteGuard: restoreGuard.run });
+          const restored = restoreNativeCodex({ stopping: true, withWriteGuard: restoreGuard.run });
           if (!restored.success) {
             cleanupSucceeded = false;
             console.error(`⚠️  Native Codex restore failed during shutdown: ${restored.message}`);
@@ -827,7 +824,7 @@ async function handleEnsure(options: { existingIsSuccess?: boolean; forceStart?:
   const owner = await findProxyOwnerBeforeJournalRecovery({ probeConfiguredPort: true, deferPidCleanup: true });
   if (!owner.live) await recoverStartStateUnderOwnershipLease({
     supervised: false,
-    acquireLease: () => acquireOwnershipMutationLease(serviceStatePaths()),
+    acquireLease: acquireHomeMutationLease,
     decide: () => ({ kind: "proceed" }),
     stayOut: () => { throw new Error("ordinary ensure has no service stay-out decision"); },
     recover: () => recoverStartJournalAfterOwnerRecheck(owner),
@@ -1040,7 +1037,684 @@ async function handleStop(approval?: StopApproval) {
   finally { try { await finishConnectedStop?.(); } finally { lease.release(); } }
 }
 
-import { handleUninstall } from "./uninstall-command";
+async function handleStopUnlocked(snapshot: GuardedStopSnapshot | undefined, onFence: (finish: () => Promise<void>) => void) {
+  // The receipt must name the endpoint the owner was stopping — an obligation nobody can
+  // locate cannot be proven discharged. Only the runtime record knows it; a proxy started
+  // with an explicit --port is not on the configured one.
+  const endpointOf = (runtime: { port: number; hostname?: string } | null): { hostname: string; port: number } | null =>
+    runtime?.port ? { hostname: runtime.hostname ?? "127.0.0.1", port: runtime.port } : null;
+  let stopFailed = false;
+  let historyOnlyFailure = false;
+  /**
+   * Obligations this run deliberately kept because the Codex history preflight refused
+   * before restoring anything (#4718). Non-null selects the deferred exit code.
+   */
+  let historyDeferredNonces: string[] | null = null;
+  // Only Task Scheduler respawns after a successful stop (#764), so only it earns the
+  // restart-window wait; launchd, systemd and WinSW are down when they say so.
+  let schedulerCanRespawn = false;
+  let stoppedService = false;
+  let nativeRestoreHandledByProxy = false;
+  // An ownership mismatch means the service manager was never even contacted: the installed
+  // service is still live and will respawn the proxy. Tearing down SHARED state in that
+  // situation (native Codex config, the Grok fence) removes config out from under a running
+  // service — the exact failure this flag prevents. A plain stop failure is different: we
+  // tried, so local teardown still proceeds.
+  let ownershipBlocked = false;
+  // A sibling instance's shared teardown is not this stop's to run: the client routing belongs
+  // to the live proxy it ran beside (`src/codex/sibling-start.ts`). Read before any stop removes
+  // the record; a record left behind by a hard-killed sibling still says so.
+  const initialRuntime = readRuntimePort();
+  const siblingOfPort = initialRuntime?.siblingOfPort;
+  const stoppingSibling = siblingOfPort !== undefined;
+  if (stoppingSibling && snapshot && snapshot.manager.kind !== "absent") {
+    return approvalChanged("the sibling runtime record conflicts with the approved service manager");
+  }
+  const connectedClientState = readClientConnectionState();
+  let connectedClientSkip = stoppingSibling ? null : connectedClientStopSkipLine(connectedClientState);
+  // Deferring shared teardown to this process is an obligation, so record it on disk
+  // before asking for it (#3008). A parent that dies mid-stop would otherwise leave the
+  // client config routed at a proxy that is already gone, with nothing to find later.
+  //
+  // `inheritedTeardowns` is the inverse case: PREVIOUS stops that left obligations
+  // unfinished. Snapshot them BEFORE this run claims anything, so this run's own receipt
+  // is never mistaken for one it inherited.
+  //
+  // Ownership is decided by IDENTITY, not by bare liveness. A receipt records a number, and
+  // the OS reuses numbers: once the owner exits, an unrelated process can be handed its PID,
+  // and `isProcessAlive` alone then answers "that stop is still running" for as long as the
+  // new process lives. The receipt is filtered out, so no run ever recovers it, quarantines
+  // it or even mentions it — while both updater gates keep seeing an outstanding obligation
+  // and refuse. That is the permanent fail-closed reported in #4897: no proxy running, a
+  // dead owner, and `ocx update` aborting on `teardown-outstanding` every time.
+  //
+  // Requiring the live PID to be an opencodex process is the narrowing that costs the safety
+  // intent nothing: a stop that really is in flight is still left strictly alone, because its
+  // process is one of ours. Recognizing the receipt as abandoned only admits it to the
+  // recovery loop below, which still has to prove the recorded endpoint is down before
+  // anything is restored.
+  const teardownOwnerStillRunning = (ownerPid: number): boolean =>
+    isProcessAlive(ownerPid) && isLikelyOcxProcess(ownerPid);
+  const savedLink = connectedClientState.kind === "connected" && connectedClientState.value.transport === "link";
+  const pendingTeardowns = savedLink ? [] : listPendingTeardowns();
+  const inheritedTeardownSnapshot = savedLink
+    ? (await import("../client/stop-native-handoff")).readLinkInheritedTeardowns()
+    : pendingTeardowns.filter(read => isPendingTeardownAbandoned(read, teardownOwnerStillRunning));
+  let linkStop: LinkStopPreflight | undefined;
+  let stopTarget: StopTargetProof | undefined;
+  const stopRole = await classifyStopRole(connectedClientState, initialRuntime, pendingTeardowns);
+  const connectedStop = stopRole === "connected";
+  const trackedStopPid = connectedStop ? null : snapshot?.approval.pid ?? readPid();
+  const verifyStandaloneRecord = stopRole === "unknown" && connectedClientState.kind === "disconnected" && trackedStopPid !== null
+    ? await proveStandaloneStopRecord(initialRuntime, trackedStopPid, pendingTeardowns) : undefined;
+  if (trackedStopPid !== null) {
+    const standaloneRuntime = (stopRole === "standalone" || stoppingSibling || verifyStandaloneRecord) && initialRuntime?.pid === trackedStopPid
+      && Bun.deepEquals(readRuntimePort(trackedStopPid), initialRuntime, true);
+    if (!standaloneRuntime && !(connectedClientState.kind === "disconnected" && isRegisteredServiceStopTarget(trackedStopPid))) {
+      return stopOwnershipRefused(unclassifiedStopTarget(trackedStopPid));
+    }
+  }
+  const preflight = connectedStop ? await preflightConnectedClientStop(snapshot?.approval, onFence, inheritedTeardownSnapshot,
+    proof => { linkStop = proof; connectedClientSkip = null; }, proof => { stopTarget = proof; }, siblingOfPort) : null;
+  const connectedClientAlreadyStopped = preflight === "already-stopped";
+  if (preflight && preflight !== "already-stopped") return preflight;
+  const inheritedTeardowns = stopTarget?.terminateSibling ? [] : inheritedTeardownSnapshot;
+  // Structured twin of the human lines below, for `ocx stop --json`: one document the
+  // desktop shell can read across the process boundary (D4). Every field is assigned
+  // where the corresponding boolean already flips — the summarizer never re-decides.
+  const record: StopRunRecord = {
+    service: "absent",
+    proxy: "unknown",
+    sharedTeardown: "skipped",
+    inheritedTeardownBlocks: false,
+    receiptClearFailed: false,
+  };
+  let teardownNonce: string | undefined;
+  // #7423: an update that restarts the proxy asks this stop to leave Codex routing for the replacement.
+  // Client start never discharges a standalone update-handover receipt or reapplies routing.
+  const handoverRequested = updateTeardownHandoverRequested(process.env, () => shouldSyncCodexOnStart(loadConfig()))
+    && !stoppingSibling && readClientConnectionState().kind !== "connected";
+  let deferralHonoredByProxy = false;
+  const verifyStopTarget = (pid?: number) => {
+    if (connectedStop) return verifyConnectedStopTarget(stopTarget, linkStop, pid);
+    const current = readClientConnectionState();
+    if (!stoppingSibling && current.kind === "connected" && current.value.transport === "link") throw unsupportedConnectedStop();
+    const trackedPid = readPid();
+    if (trackedPid !== null && trackedPid !== trackedStopPid) throw unclassifiedStopTarget(trackedPid);
+    verifyStandaloneRecord?.();
+  };
+  const claimTeardown = (endpoint: { hostname: string; port: number }, endpointSource: "exact" | "guessed") => {
+    if (teardownNonce || stoppingSibling || (!linkStop && connectedClientSkip)) return;
+    try {
+      teardownNonce = claimPendingTeardown(endpoint, endpointSource, process.pid, handoverRequested ? "update-restart" : undefined, windowsPartAReceiptRecord(), linkStop?.owner, linkStop?.inheritedTeardownDigest).nonce;
+    } catch (err) {
+      // A Link Child can exit before native restoration. Record that obligation first.
+      if (linkStop) throw new ProxyOwnershipRefusedError(`Link Child stop refused: could not record the deferred-teardown receipt (${err instanceof Error ? err.message : String(err)}). Repair the OpenCodex home's storage and retry ocx stop.`, "link_teardown_receipt_failed");
+      if (windowsStopRequiresReceipt()) { ownershipBlocked = true; stopFailed = true; throw err; }
+      console.warn(`⚠️  Could not record the deferred-teardown receipt: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+  // Use one endpoint for the receipt and POST. A connected stop needs its own proved target.
+  const stopWithDeferral = async (pid: number, discovered?: { hostname: string; port: number } | null): Promise<boolean> => {
+    verifyStopTarget(pid);
+    if (stopTarget?.terminateSibling) {
+      stopTarget.terminateSibling();
+      return false;
+    }
+    const verifiedLink = linkStop;
+    const exact = connectedStop ? endpointOf(stopTarget?.target ?? null) : discovered ?? endpointOf(readRuntimePort(pid));
+    if (connectedStop && !exact) throw unsupportedConnectedStop();
+    if (connectedClientSkip) await assertConnectedClientStopSupported(exact ? { ...exact, pid } : null);
+    claimTeardown(exact ?? configuredStopEndpoint(), exact ? "exact" : "guessed");
+    verifyStopTarget(pid);
+    const graceful = await stopProxy(pid, {
+      deferSharedTeardownNonce: teardownNonce,
+      // "not-owned" is refused only for a positively identified Link connection, read at the
+      // POST: an old build answers it while preserving the loopback route this stop must
+      // restore. A connect committed mid-stop can make this a hub client whose answer is
+      // truthful, so the entry-time skip snapshot cannot stand in for this check.
+      acceptNotOwnedTeardown: notOwnedTeardownIsAcceptable(readClientConnectionState(), stoppingSibling),
+      runtimeEndpoint: exact ?? undefined,
+      runtimeEndpointOnly: true,
+      ...(verifiedLink ? { forceKill: verifiedLink.forceKill } : { mayTerminate: () => { verifyStopTarget(pid); return true; } }),
+      skipPortWait: windowsPartBOwnsPortWait(), // #7771: Part B owns the Windows port wait on both paths.
+    });
+    // A valid receipt means the proxy deferred shared teardown to this process. If the
+    // receipt could not be written, the proxy restores it itself and the caller must not
+    // attempt a second restore after a graceful stop. A hard-kill always leaves restore
+    // to this process. #7423: only a confirmed deferral kept the proxy's own exit cleanup off.
+    if (graceful && teardownNonce) deferralHonoredByProxy = true;
+    return graceful && !teardownNonce;
+  };
+  const approvedEndpoint = snapshot
+    ? { hostname: probeHostname(snapshot.approval.hostname || undefined), port: snapshot.approval.port }
+    : null;
+  // Only an exact runtime endpoint may back a handover; without one the ordinary restore runs.
+  const claimHandoverBeforeManager = () => {
+    if (!handoverRequested) return;
+    const exact = endpointOf(connectedStop ? stopTarget?.target ?? null : readRuntimePort());
+    if (exact) claimTeardown(exact, "exact");
+  };
+  let guardedStep: Awaited<ReturnType<typeof runGuardedManagerStep>> | null = null;
+  try {
+    const serviceStop = snapshot
+      ? (guardedStep = await runGuardedManagerStep(snapshot, {
+          revalidateManager: () => inspectGuardedTarget(snapshot.approval.pid, snapshot.approval.port),
+          stopManager: () => {
+            verifyStopTarget();
+            if (approvedEndpoint) claimTeardown(approvedEndpoint, "exact");
+            return stopGuardedManager({ approvedPort: snapshot.approval.port, receiptNonce: () => teardownNonce, inheritedReceipts: inheritedTeardownProbeCount(inheritedTeardowns) });
+          },
+          signalApproved: () => stopWithDeferral(snapshot.approval.pid, approvedEndpoint),
+          settle: () => settleApprovedTarget(snapshot.approval),
+          confirmFreed: () => confirmGuardedFreed(record),
+          managerState: () => observeGuardedStopped(snapshot.manager),
+        })).service
+      // A sibling never runs under a service manager: an installed one belongs to the live owner,
+      // and its ownership check would fail this stop and skip the stale-record purge below.
+      // #7423: a manager stop takes the proxy down itself, so a handover claims its receipt first.
+      : stoppingSibling || connectedClientAlreadyStopped ? noServiceStop() : await (async () => {
+        verifyStopTarget();
+        const linkEndpoint = linkStop && endpointOf(linkStop.target);
+        if (linkEndpoint) claimTeardown(linkEndpoint, "exact");
+        else claimHandoverBeforeManager();
+        return stopServiceForOcxStop({ receiptNonce: () => teardownNonce, inheritedReceipts: inheritedTeardownProbeCount(inheritedTeardowns) });
+      })();
+    record.service = serviceStop;
+    stoppedService = serviceStop === "stopped" || serviceStop === "stopped-respawnable";
+    schedulerCanRespawn = serviceStop === "stopped-respawnable" || windowsPartBDue();
+    // No "won't respawn" claim here: a stopped Task Scheduler can still respawn through
+    // its wrapper, which the verification below is what actually settles.
+    if (stoppedService) console.log("🛑 Service manager stopped.");
+    const heldByWindows = windowsPartAHolds(record);
+    ownershipBlocked = heldByWindows || ownershipBlocked; // #7771: no POST and no shared teardown.
+    if (serviceStop === "failed") {
+      // A manager that would not stop can respawn the proxy. That is a real stop failure,
+      // not a history-only one, and an update must not replace files over it (#3008).
+      stopFailed = true;
+      if (!heldByWindows) console.error("❌ The installed service manager did not stop; it may respawn the proxy.");
+    }
+    if (serviceStop === "state-unknown") {
+      stopFailed = true;
+      if (!heldByWindows) console.error("❌ The service state could not be verified. Check 'ocx service status' for details.");
+    }
+    // #8960: a held Part A that changed nothing owes no teardown, so the receipt this run claimed
+    // before it goes too. Kept, the next stop inherits it and budgets one more probe, so each
+    // refused retry needed more time than the last and an update could wedge for good.
+    if (teardownNonce && windowsPartAHeldUnchanged() && clearPendingTeardown(teardownNonce)) teardownNonce = undefined;
+  } catch (err) {
+    record.service = "error";
+    if (err instanceof ProxyOwnershipRefusedError || isServiceOwnershipError(err) || windowsChildStopHeld()) {
+      ownershipBlocked = true;
+      stopFailed = true;
+      console.error(`❌ ${err instanceof Error ? err.message : String(err)}`);
+      console.error(err instanceof ProxyOwnershipRefusedError
+        ? "   Skipping shared teardown (native Codex restore, Grok config) because the stop could not be verified."
+        : "   Skipping shared teardown (native Codex restore, Grok config): the installed service is still running.");
+    } else {
+      console.error(`⚠️  Service manager stop failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  if (snapshot) {
+    if (guardedStep?.effect === "approval-changed") {
+      return approvalChanged(guardedStep.detail, guardedStep.stopReason);
+    }
+    if (guardedStep?.effect === "manager-still-active") {
+      return managerStillActive(record.service, record);
+    }
+    if (guardedStep?.effect === "stopped") {
+      record.proxy = guardedStep.proxy;
+      nativeRestoreHandledByProxy = guardedStep.handledByProxy;
+      removePid(snapshot.approval.pid);
+      removeRuntimePort(snapshot.approval.pid);
+    } else {
+      stopFailed = true;
+      ownershipBlocked = true;
+      record.proxy = "unknown";
+      console.error("The approved runtime could not be verified after the guarded stop step.");
+    }
+  } else if (windowsChildStopHeld() || (connectedStop && ownershipBlocked)) { /* No process stop after the connected manager gate refused. */ } else {
+  const attestedPid = linkStop?.target.pid ?? (stopTarget?.terminateSibling ? stopTarget.target.pid : undefined);
+  const pid = readPid() ?? (attestedPid !== undefined && isProcessAlive(attestedPid) ? attestedPid : null);
+  if (pid) {
+    try {
+      // The management API can drain before exit. A deferral receipt leaves shared teardown
+      // with this process until after respawn verification.
+      nativeRestoreHandledByProxy = await stopWithDeferral(pid);
+      console.log(`✅ Proxy (PID ${pid}) stopped.`);
+      removePid(pid);
+      removeRuntimePort(pid);
+      record.proxy = "stopped";
+    } catch (err) {
+      stopFailed = true;
+      record.proxy = err instanceof ProxyOwnershipRefusedError ? "ownership-refused" : "stop-failed";
+      console.error(`❌ Failed to stop proxy (PID ${pid}).`);
+      // stopProxy throws with the reason — an ownership refusal (409) carries the
+      // remediation ("run the stop from that home"). Swallowing it leaves the operator
+      // with a bare failure and a manual `kill` as the obvious next move, which is the
+      // exact teardown the refusal exists to prevent.
+      const detail = err instanceof Error ? err.message : String(err);
+      if (detail) console.error(`   ${detail}`);
+      if (err instanceof ProxyOwnershipRefusedError) {
+        ownershipBlocked = true;
+        // Every refusal `POST /api/stop` produces is written for an API client, so it
+        // recommends `ocx stop` — the command printing it. Following that advice returns
+        // the operator to this exact message, which is the loop #4169 was filed for. The
+        // service manager was already asked to stop above, so name what is actually left.
+        console.error(`   ${refusalNextStep(err.code)}`);
+        console.error("   Skipping shared teardown (native Codex restore, Grok config): the refusing proxy is still running.");
+      }
+    }
+  } else {
+    // Snapshot stale state before probing; purge only exact values if another start races us.
+    const stalePidValue = readPidFileValue();
+    const staleRuntimePid = readRuntimePort()?.pid ?? null;
+    // Orphan recovery: a live proxy can outlive its pid file (crash, manual delete,
+    // corrupt file). Identity-checked liveness still finds it via the runtime record.
+    const live = await findLiveProxy({ acceptPackageTreeFenced: true, ...orphanDiscoveryCap() });
+    if (siblingStopFoundOwner(siblingOfPort, live)) {
+      record.proxy = "not-running";
+      console.log(`The sibling instance is already gone; the proxy on port ${siblingOfPort} was left running.`);
+    } else if (live?.pid && (await proveLiveProxyOwnedByHome(live)) !== "proven") {
+      stopFailed = true;
+      ownershipBlocked = true;
+      record.proxy = "ownership-refused";
+      console.error(`❌ A proxy answers on port ${live.port}, but it has not proved it belongs to this home; refusing to stop it.`);
+      console.error("   Skipping shared teardown (native Codex restore, Grok config) while that proxy is running.");
+    } else if (live?.pid) {
+      try {
+        nativeRestoreHandledByProxy = await stopWithDeferral(live.pid, { hostname: live.hostname ?? "127.0.0.1", port: live.port });
+        console.log(`✅ Proxy (PID ${live.pid}) stopped.`);
+        record.proxy = "stopped-orphan";
+      } catch (err) {
+        stopFailed = true;
+        record.proxy = err instanceof ProxyOwnershipRefusedError ? "ownership-refused" : "stop-failed";
+        console.error(`❌ Failed to stop proxy (PID ${live.pid}).`);
+        const detail = err instanceof Error ? err.message : String(err);
+        if (detail) console.error(`   ${detail}`);
+        if (err instanceof ProxyOwnershipRefusedError) {
+          ownershipBlocked = true;
+          // Same loop as the tracked-pid path above: the refusal recommends this command.
+          console.error(`   ${refusalNextStep(err.code)}`);
+          console.error("   Skipping shared teardown (native Codex restore, Grok config): the refusing proxy is still running.");
+        }
+      }
+    } else if (live) {
+      // Identity-confirmed live, but no PID this process can kill: a legacy /healthz that
+      // reports no pid, or a pid that failed verification. Treating that as "nothing is
+      // running" purges the state records and then restores shared client config out from
+      // under a proxy that is still serving — the exact failure the deferral exists to
+      // prevent, arrived at from the other direction.
+      stopFailed = true;
+      record.proxy = "unresolvable-pid";
+      ownershipBlocked = true;
+      console.error(`❌ A proxy is answering on port ${live.port}, but no process id could be resolved for it, so it cannot be stopped from here.`);
+      console.error("   Skipping shared teardown: restoring client config while it serves would leave both pointing at each other.");
+      console.error("   Stop it from the home that started it, or end the process manually, then rerun 'ocx stop'.");
+    } else {
+      record.proxy = "not-running";
+      if (!stoppedService) console.log("No running proxy found.");
+    }
+    if (!stopFailed) {
+      // `readPid() === null` means the snapshotted pid file was absent, invalid, dead, or
+      // not ours — stale by definition. Purge (guarded by the snapshot) so `ocx update`'s
+      // stop gate can't wedge on it.
+      removePidIfValueIs(stalePidValue);
+      removeRuntimePortIfPidIs(staleRuntimePid);
+    }
+  }
+  }
+  // Environment ownership is independent from service ownership. Roll back current-home
+  // variables (the helper refuses foreign markers on its own) unless a sibling never set them.
+  if (!stoppingSibling) { try { revertSystemEnv(); } catch { /* best-effort */ } }
+  // A stopped Windows service is not a proven-down proxy: the `:loop` wrapper relaunches its
+  // child about 5 s later, so an immediate probe can see a dead interval (#764, #3008). On
+  // Windows Part B of the checked stop (#7771) holds the port free across that window and
+  // re-enumerates the wrappers; only then may the stop report anything but failure. launchd
+  // and systemd are down when they say so and pay no wait.
+  if (schedulerCanRespawn && !ownershipBlocked) {
+    if (await stopWindowFailed(record)) { stopFailed = true; ownershipBlocked = true; }
+  }
+  // Recovering somebody else's abandoned obligation is not the same act as finishing this
+  // run's own. This run stopped a proxy and verified the result; the inherited case has no
+  // such evidence, and `findLiveProxy` returning null covers a timeout and a malformed
+  // answer as well as a genuinely dead port. Restoring client config under a proxy that is
+  // merely unresponsive is exactly the failure the deferral exists to prevent.
+  //
+  // So an inherited obligation this run did not claim GATES the restore itself, rather
+  // than only labelling it: without a definitive "dead" from the tri-state probe, the
+  // restore does not run, the receipt stays for the next stop, and the stop fails. A
+  // warning that lets the restore happen anyway is not a gate.
+  //
+  // An UNREADABLE obligation is a third case. It names no endpoint, so nothing can ever
+  // prove its proxy down. It is NOT waved through: it fails this stop and is set aside
+  // only afterwards, so the operator gets an explicit manual step instead of a silent
+  // restore backed by no evidence. Setting it aside is still necessary — left in place it
+  // makes both updater gates run a stop that fails on it every time, which is an update
+  // that can never proceed.
+  //
+  // Inherited obligations are evaluated whether or not this run claimed its own. A stop
+  // that finds a live proxy used to skip them entirely, so older abandoned receipts
+  // accumulated forever while each run cleared only its own nonce.
+  const recoveredNonces: string[] = [];
+  const unreadable: { nonce: string }[] = [];
+  let inheritedBlocks = false;
+  if (inheritedTeardowns.length > 0 && !ownershipBlocked) {
+    const abandonedTeardownIsSafeToFinish = abandonedTeardownProbeOncePerEndpoint();
+    for (const read of inheritedTeardowns) {
+      if (read.state === "unscannable") {
+        // No file, no nonce: nothing to quarantine and nothing to remove. The home itself
+        // may be hiding an obligation, so block and ask for the directory to be fixed.
+        inheritedBlocks = true;
+        record.inheritedTeardownBlocks = true;
+        stopFailed = true;
+        console.error(`❌ ${read.detail}, so this stop cannot tell whether a shared teardown is still owed.`);
+        console.error("   Skipping shared teardown. Fix access to the opencodex home, then rerun 'ocx stop'.");
+        continue;
+      }
+      if (read.state === "invalid") {
+        unreadable.push(read);
+        inheritedBlocks = true;
+        record.inheritedTeardownBlocks = true;
+        stopFailed = true;
+        console.error(`❌ A pending-teardown receipt could not be read (${read.detail}).`);
+        console.error("   It names no endpoint, so this stop cannot prove the proxy it belonged to is down.");
+        console.error("   Confirm no proxy is running, then rerun 'ocx stop' to complete the teardown.");
+        continue;
+      }
+      if (read.receipt.endpointSource === "guessed") {
+        // The recorded address is the configured one, not the one that stop contacted. A
+        // proxy on an explicit --port can be respawned there while this address refuses,
+        // so "dead" here proves nothing and must not authorize a restore.
+        inheritedBlocks = true;
+        record.inheritedTeardownBlocks = true;
+        stopFailed = true;
+        console.error("❌ A shared teardown from an earlier stop is outstanding, but that stop could not record the address it was stopping.");
+        console.error(`   Only the configured address (${read.receipt.endpoint.hostname}:${read.receipt.endpoint.port}) was recorded, which cannot prove the right proxy is down.`);
+        console.error(`   Confirm no proxy is running, then run 'ocx restore' and remove ${pendingTeardownPathFor(read.receipt.nonce)}.`);
+        continue;
+      }
+      if (await abandonedTeardownIsSafeToFinish(read.receipt.endpoint)) {
+        recoveredNonces.push(read.receipt.nonce);
+        continue;
+      }
+      inheritedBlocks = true;
+      record.inheritedTeardownBlocks = true;
+      stopFailed = true;
+      console.error(`❌ A shared teardown from an earlier stop is still outstanding, and the proxy on ${read.receipt.endpoint.hostname}:${read.receipt.endpoint.port} could not be confirmed down.`);
+      console.error("   Skipping shared teardown: restoring client config under a proxy that may still be running is what the deferral exists to prevent.");
+      console.error("   The obligation is preserved; retry once the proxy is confirmed stopped.");
+    }
+  }
+  if (nativeRestoreHandledByProxy && !stoppingSibling && !connectedClientSkip) record.sharedTeardown = "performed-by-proxy";
+  if (stoppingSibling) console.log(`↩️  Client routing stays on the proxy at port ${siblingOfPort}; this sibling had no shared teardown to run.`);
+  if (connectedClientSkip) console.log(connectedClientSkip);
+  const restoreBlocked = ownershipBlocked || inheritedBlocks || nativeRestoreHandledByProxy || stoppingSibling || connectedClientSkip !== null;
+  const handedOver = stopHandsTeardownOver({ requested: handoverRequested, restoreBlocked, nonce: teardownNonce,
+    stopFailed, recoveredCount: recoveredNonces.length, proxy: record.proxy, service: record.service, deferralHonored: deferralHonoredByProxy });
+  // Ownership can change while the stop awaits; only the state at the restore boundary decides (#7736).
+  const boundary = restoreBlocked || handedOver ? "restore" : restoreBoundaryOwnership();
+  if (boundary !== "restore") stopFailed = settleUnrestoredStopBoundary(boundary, record, teardownNonce ? [teardownNonce, ...recoveredNonces] : recoveredNonces) || stopFailed;
+  if (handedOver) announceStopHandover();
+  else if (!restoreBlocked && boundary === "restore") {
+    if (recoveredNonces.length > 0) {
+      // A previous deferred stop died before restoring, and the probe says its endpoint is
+      // not answering. That is the whole point of leaving the receipt behind.
+      console.log("↩️  Finishing a shared teardown left unfinished by an earlier stop.");
+    }
+    const restore = await restoreSharedClientStateAfterStop(reportRetainedCodexProviderTable);
+    if (restore.boundary) stopFailed = settleUnrestoredStopBoundary(restore.boundary, record, teardownNonce ? [teardownNonce, ...recoveredNonces] : recoveredNonces) || stopFailed;
+    else {
+      record.sharedTeardown = restore.historyDeferred ? "refused" : restore.other ? "failed" : "restored";
+      if (restore.other) stopFailed = true;
+      else if (restore.historyDeferred) historyDeferredNonces = teardownNonce ? [teardownNonce, ...recoveredNonces] : recoveredNonces;
+      else if (restore.historyOnly) historyOnlyFailure = true;
+      // A history preflight refusal restored nothing, so the obligation survives (#4718).
+      if (restore.historyDeferred) {
+        console.error("   The shared teardown was refused before it changed anything, so it is still owed.");
+        console.error("   Its receipt is preserved; run 'ocx stop' again once Codex is closed to retry the restore.");
+      }
+      if (!restore.other && !restore.historyDeferred) {
+        stopFailed = clearRestoredStopReceipts(record, teardownNonce ? [teardownNonce, ...recoveredNonces] : recoveredNonces) || stopFailed;
+      }
+    }
+  }
+  // Set an unreadable receipt aside only AFTER the outcome is known. Renaming it earlier
+  // would take it out of the recovery loop while the restore it stood for had not run.
+  //
+  // Setting aside is NOT discharging. The renamed file still counts as an outstanding
+  // obligation (`isAnyTeardownObligationFileName`), so both updaters keep refusing to
+  // install until an operator removes it — the rename only stops every later stop from
+  // re-reading the same garbage. Skipped under `ownershipBlocked` because a foreign
+  // service still owns this state and none of it is ours to move.
+  if (unreadable.length > 0 && !ownershipBlocked) {
+    for (const read of unreadable) {
+      const moved = quarantinePendingTeardown(read.nonce);
+      if (moved) {
+        console.error(`⚠️  That unreadable receipt was set aside at ${moved}. It still blocks 'ocx update', and 'ocx stop' has NOT restored on its behalf.`);
+        console.error("   To clear it: confirm no proxy is running, run 'ocx restore', then delete that file.");
+      } else {
+        console.error(`❌ It could not be set aside either: ${pendingTeardownPathFor(read.nonce)}. Remove it manually after running 'ocx restore'.`);
+      }
+    }
+  }
+  // Set the code rather than exiting inline: this function returns a value its dispatcher
+  // reads, so exiting here would take that decision away from the caller.
+  //
+  // A history-only failure gets its own code so `ocx update` can tell "the proxy is down
+  // and a manifest needs review" from "the proxy would not stop" (#3008). Ordinary failure
+  // still wins: it is the stronger signal.
+  if (stopFailed) process.exitCode = 1;
+  else if (historyOnlyFailure) process.exitCode = STOP_HISTORY_INCOMPLETE_EXIT_CODE;
+  // The deferred code says "the only obligations left are the ones I just decided to
+  // keep". It is read across a process boundary by an updater that will replace package
+  // files on the strength of it, so this run has to be able to prove the claim: if any
+  // other obligation is sitting in the home — quarantined, or a concurrent stop's — the
+  // claim is false and the ordinary failure code is the honest answer. That is also the
+  // behaviour before #4718, so the fallback loses nothing that used to work.
+  else if (historyDeferredNonces) {
+    process.exitCode = pendingTeardownsAreExactly(historyDeferredNonces)
+      ? STOP_HISTORY_DEFERRED_EXIT_CODE
+      : 1;
+  }
+  else if (handedOver) process.exitCode = STOP_TEARDOWN_HANDED_OVER_EXIT_CODE;
+  const signals = {
+    failed: stopFailed,
+    historyOnly: historyOnlyFailure,
+    historyDeferred: historyDeferredNonces !== null,
+    exitCode: Number(process.exitCode ?? 0),
+  };
+  if (record.settlementEvidence || historyOnlyFailure) record.teardownObligationsRemain = pendingTeardownOutstanding();
+  const summary = summarizeStopRun(record, signals);
+  if (snapshot && !stopFailed) {
+    return guardFinalStopSummary(record, () => observeGuardedStopped(snapshot.manager),
+      () => ({ ok: !stopFailed, summary }));
+  }
+  return { ok: !stopFailed, summary };
+}
+
+async function handleUninstall() {
+  // Before every teardown step: an elevated run must not act on a home another account can change.
+  const privilegeRefusal = uninstallPrivilegeRefusal(getConfigDir());
+  if (privilegeRefusal) { console.error(`❌ ${privilegeRefusal}`); process.exit(1); }
+  /** Definitive "nothing is answering" on every endpoint this home could serve, captured before the stop. */
+  const proxyEndpointProvenDown = captureUninstallEndpointProof(() => endpointsToProve(readRuntimePort(), loadConfig()), probeEndpointLiveness);
+  const failures: string[] = [];
+
+  const runStep = async (label: string, step: () => void | boolean | Promise<void | boolean>) => {
+    try {
+      const changed = await step();
+      if (changed === false) console.log(`- ${label}: not installed`);
+      else console.log(`✅ ${label}`);
+    } catch (err) {
+      failures.push(label);
+      console.error(`⚠️  ${label} failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  // Consume the DETAILED outcome. The boolean helper returns false for "not installed",
+  // "refused to stop" and "state could not be read" alike, so this step used to print
+  // "not installed" for a manager that might still be running and then tear down shared
+  // config underneath it (#3008).
+  // The authorization rule lives in `uninstall-plan` so it can be exercised for every
+  // failure permutation by calling it, rather than by reading this function's source.
+  const observed: UninstallObservation = {
+    serviceStop: null,
+    proxyProvenDown: false,
+    serviceRemoval: null,
+    respawnWindowVerified: false,
+  };
+  // The receipt an uninstall's Windows proxy stop claimed; discharged only after Part B
+  // and the shared restore succeeded, kept for recovery otherwise (#7771, #3008).
+  let uninstallStopNonce: string | undefined;
+  await runStep("service stopped", async () => {
+    const outcome = await stopServiceForUninstall();
+    observed.serviceStop = outcome;
+    if (outcome === "absent") return false;
+    if (outcome === "failed") {
+      throw new Error(windowsPartAFailureMessage() ?? "the installed service manager did not stop; it may respawn the proxy");
+    }
+    if (outcome === "state-unknown") {
+      throw new Error(windowsPartAFailureMessage() ?? "the service state could not be verified. Check 'ocx service status' for details");
+    }
+    return true;
+  });
+
+  await runStep("proxy stopped", async () => {
+    // #7771 / #3008: on Windows this claims the teardown receipt before the child stop and
+    // forbids the forced fallback when Part A did not prove the manager stopped, so shared
+    // client config is never restored under a wrapper that can relaunch the proxy.
+    const result = await stopUninstallProxy({
+      platform: process.platform,
+      serviceStop: observed.serviceStop,
+      readPid,
+      findLiveProxy,
+      endpointProvenDown: proxyEndpointProvenDown,
+      partARecord: windowsPartAReceiptRecord,
+      stop: (target, io) => stopProxy(target, io),
+      removeTracked: pid => {
+        removePid(pid);
+        removeRuntimePort(pid);
+      },
+      portWaitOwned: windowsPartBOwnsPortWait,
+    });
+    uninstallStopNonce = result.nonce;
+    observed.proxyProvenDown = result.provenDown;
+    return result.changed;
+  });
+
+  await runStep("service removed", () => {
+    // Windows only: a Part A that failed (or could not read the state, or left a wrapper
+    // that can still respawn) leaves a manager this uninstall cannot account for. Deleting
+    // its registration would remove the evidence without stopping the wrapper, and
+    // `ocx service uninstall` refuses in the same states. The failure stays recorded so the
+    // shared teardown below stays blocked.
+    const outcome = uninstallServiceRemoval(observed, uninstallServiceDetailed);
+    observed.serviceRemoval = outcome;
+    // "absent" and "removed" are both fine; a failure is not, and it used to look like
+    // absence on darwin and linux.
+    if (outcome === "failed") throw new Error("the installed service could not be removed");
+    return outcome === "removed";
+  });
+
+  // Only Task Scheduler can respawn through a surviving wrapper, and removing the
+  // registration does not prove the running one died. Poll the same window `ocx stop` does
+  // before shared config is allowed down (#764, #3008).
+  if (respawnWindowRequired(observed)) {
+    await runStep("respawn window verified", async () => {
+      await verifyUninstallStopWindow(); // Windows: Part B (#7771); otherwise the legacy re-poll.
+      // A null from that poll is not proof either: its identity probe returns null on a
+      // timeout, so a respawned-but-unresponsive proxy looks the same as none. Require the
+      // tri-state probe to say dead on every candidate before calling the window verified.
+      if (!await proxyEndpointProvenDown()) {
+        throw new Error("no survivor answered after the service was removed, but the endpoint could not be confirmed down either; confirm nothing is serving, then rerun");
+      }
+      observed.respawnWindowVerified = true;
+      return true;
+    });
+  }
+
+  if (process.platform === "win32") {
+    await runStep("Windows tray removed", async () => {
+      const { getWindowsTrayStatus, uninstallWindowsTray } = await import("../tray/windows");
+      const tray = getWindowsTrayStatus();
+      if (!tray.installed && !tray.stale && !tray.running) return false;
+      uninstallWindowsTray();
+    });
+  }
+
+  // Shared client config comes down only once nothing that could still be serving is
+  // unaccounted for. Restoring it under a live, still-managed proxy leaves both pointing
+  // at each other — the same failure `ocx stop` refuses (#3008).
+  if (sharedTeardownAuthorized(observed)) {
+    await runStep("native Codex restored", async () => {
+      const r = await restoreNativeCodexAsync();
+      if (!r.success) throw new Error(r.message);
+      if (r.retainedCodexProviderTable) {
+        reportRetainedCodexProviderTable(r.retainedCodexProviderTable);
+      }
+    });
+
+    await runStep("Grok Build config restored", () => {
+      const r = stripGrokConfig();
+      if (!r.ok) throw new Error(r.message);
+      return r.changed;
+    });
+  } else {
+    failures.push("native Codex restored", "Grok Build config restored");
+    console.error("⚠️  Skipping shared teardown (native Codex restore, Grok config): a service or proxy could not be proven stopped.");
+    console.error("   Resolve the failures above and rerun 'ocx uninstall' — service removal and local state cleanup are also unfinished.");
+    console.error("   'ocx restore' is an interim step if you need native routing back before then.");
+  }
+
+  // The obligation the proxy stop deferred is discharged only now: Part B and the shared
+  // restore both succeeded. Otherwise the receipt stays for the next stop to finish.
+  if (uninstallStopNonce && failures.length === 0) {
+    completeWindowsServiceStopReceipt(uninstallStopNonce);
+  }
+
+  await runStep("system env vars reverted", () => {
+    const r = revertSystemEnv();
+    if (!r.reverted && r.reason !== "no tracking file" && r.reason !== "not macOS") throw new Error(r.reason ?? "revert failed");
+  });
+
+  await runStep("shell hook removed", () => {
+    const r = uninstallShellHook();
+    if (!r.removed && r.reason !== "not installed" && r.reason !== "not macOS") throw new Error(r.reason ?? "remove failed");
+  });
+
+  try {
+    const { uninstallCodexShimAsync } = await import("../codex/shim");
+    const r = await uninstallCodexShimAsync();
+    if (r.refused) { failures.push("Codex autostart shim removed"); console.error(`⚠️  Codex autostart shim removed failed: ${r.message}`); }
+    else console.log(r.removed ? "✅ Codex autostart shim removed" : "- Codex autostart shim removed: not installed");
+  } catch (err) {
+    failures.push("Codex autostart shim removed");
+    console.error(`⚠️  Codex autostart shim removed failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  if (failures.length === 0) {
+    await runStep("opencodex config removed", async () => {
+      const result = await removeOwnedConfigAfterDesktopCleanup(observed);
+      if (result.status === "absent") return false;
+      if (result.status === "removed") return true;
+      const residual = result.residualPaths.length > 0
+        ? ` Residual path(s): ${result.residualPaths.join(", ")}`
+        : "";
+      throw new Error(`${result.status} uninstall: ${result.reason ?? "config state was not removed"}.${residual}`);
+    });
+  } else {
+    console.error("Leaving opencodex config/backups in place so the failed restore step can be retried.");
+  }
+
+  if (failures.length > 0) {
+    console.error(`\nUninstall finished with ${failures.length} failed step(s): ${failures.join(", ")}`);
+    process.exit(1);
+  }
+  console.log("\n✅ opencodex local state removed. Remove the package with: npm uninstall -g @bitkyc08/opencodex");
+}
+
 async function handleRecoverHistory() {
   if (args[1] === "--ocx-compaction") {
     const threadId = args[2];

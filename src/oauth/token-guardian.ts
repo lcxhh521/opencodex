@@ -25,7 +25,7 @@ import {
   CodexCredentialRefreshBusyError,
   CodexCredentialRefreshStaleError,
 } from "../codex/account-store";
-import { generationAlreadyReconciled, generationWriterMayCommit } from "../lib/generation-fence";
+import { generationAlreadyReconciled, generationWriterIsStale } from "../lib/generation-fence";
 import { codexWarmupFailureReason, warmCodexAccount } from "../codex/warmup";
 import { codexAccountFetch } from "../codex/account-egress-runtime";
 import { getMainAccountToken, MAIN_CODEX_ACCOUNT_ID } from "../codex/main-account";
@@ -55,7 +55,7 @@ const DEFAULTS = {
   failureBackoffBaseSeconds: 300,
   failureBackoffMaxSeconds: 3600,
   codexWarmupMaxAgeSeconds: 691_200, // 8d — matches Codex managed-auth last_refresh cadence.
-  codexWarmupModel: "gpt-5.6-luna",
+  codexWarmupModel: "gpt-6-luna",
 };
 
 interface BackoffEntry {
@@ -104,7 +104,7 @@ function recordFailure(
   permanent: boolean,
   writerGeneration = captureConfigGeneration(),
 ): void {
-  if (!generationWriterMayCommit(lastReconciledGeneration, writerGeneration, liveBackoffKeys.has(key))) return;
+  if (generationWriterIsStale(writerGeneration, lastReconciledGeneration, () => liveBackoffKeys.has(key))) return;
   const prev = backoff.get(key);
   const attempts = (prev?.attempts ?? 0) + 1;
   // Permanent failures (revoked/expired refresh token) wait the full ceiling — nothing but a
@@ -293,7 +293,7 @@ export async function guardianSweep(nowMs: number = Date.now()): Promise<Guardia
 }
 
 export function reconcileGuardianBackoff(context: GenerationContext): number {
-  if (generationAlreadyReconciled(lastReconciledGeneration, context.generation)) return 0;
+  if (generationAlreadyReconciled(context.generation, lastReconciledGeneration)) return 0;
   const valid = new Set<string>();
   for (const id of context.codexAccountIds) valid.add(`codex:${id}`);
   for (const key of context.oauthAccountKeys) {

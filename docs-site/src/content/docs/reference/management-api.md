@@ -330,8 +330,13 @@ Refusal precedence is unchanged.
 This diagnostic mapping adds no automatic replay or retry.
 
 `GET /api/logs` accepts an optional opaque `cursor` from its previous response. The envelope preserves
-`logs`, `total`, `generatedAt` and `timeZone`, and adds `cursor` and `reset`. Without a cursor it returns
-the full filtered window. A valid unchanged prefix returns only appended rows; `reset: true` replaces
+`logs`, `total`, `generatedAt` and `timeZone`, and adds `cursor`, `reset` and `active`. `active` is a bounded
+read-time list of in-flight translated Claude Messages progress snapshots (stream preference, delivery mode,
+enqueued text counters, upstream generation counters and timestamps; no message text, headers or credentials);
+`requestId` filters both the completed rows and the active snapshots; queries narrowed by another
+row selector (`provider`, `model`, `account`, `conversation`, `status` or `protocolMode`) omit
+`active` entries rather than widening past their filter. Without a cursor it returns the full
+filtered window. A valid unchanged prefix returns only appended rows; `reset: true` replaces
 the client window after edits, eviction, query changes or restart. Invalid cursors return HTTP 400 with
 `error.code: "invalid_cursor"`. Authentication is unchanged. The dashboard falls back to full snapshots
 for older servers. This reduces response bytes for stable windows; server projection remains bounded
@@ -592,6 +597,11 @@ the index: a filtered response reports what a full scan would report. The index 
 rebuildable — delete the file and the next filtered query rebuilds it from `usage.jsonl`, which stays
 the only authority and is never truncated or rewritten. A replaced, truncated or rewritten ledger
 rebuilds the index rather than extending stale rows.
+A running proxy also keeps the index current by itself, shortly after it starts and every five
+minutes. It rebuilds an index left behind by an upgrade that changed the index format, catches up an
+index more than 16 MiB behind the ledger, and creates a missing index on a hub or on a Home with
+Remote Links once the ledger is larger than 16 MiB. Usage reads relayed for a Remote Link Child wait
+for that work instead of scanning the whole ledger once per Child.
 
 The index is created private to your user, and a file at that path that is not this index is left
 alone. If the index cannot be used — an unwritable home, a full disk, another process holding it, or
@@ -720,11 +730,11 @@ can still fail when a recorded session has no surviving rollout file.
 | `GET /api/catalog` | Return the installed Codex catalog document. Remote clients should prefer the data-plane `GET /v1/catalog`, which still requires an ordinary data-plane credential but not an admin token. | 404 catalog not found |
 | `GET /api/models` | Return the dashboard/CLI model rows | `catalog_busy` when gathering is saturated |
 | `GET /api/client-config?client=...` | Build a read-only client config for any supported file integration | 400 unsupported client; 503 catalog unavailable |
-| `PUT /api/disabled-models` | Replace the shared disabled-model list | 400 invalid JSON |
+| `PUT /api/disabled-models` | Replace the shared disabled-model list. An empty `models` array clears it | 400 invalid JSON, or `models` is not an array of model ids |
 | `PUT /api/model-visibility` | Atomically change provider- or model-level visibility | 400 invalid provider, scope, target, or body; 409 `initial_model_selection_pending` (refresh the model list and retry) |
 | `GET, POST /api/custom-models` | List custom models or add one | 400 invalid fields; 404 provider missing; 409 duplicate model |
 | `PUT, DELETE /api/custom-models/{id}` | Edit or delete one custom model | 400 invalid id/fields; 404 not found; 409 duplicate model |
-| `GET, PUT /api/selected-models` | Read provider allowlists and availability, or replace one allowlist | 400 missing provider/body; 404 unknown provider; PUT 409 `initial_model_selection_pending` |
+| `GET, PUT /api/selected-models` | Read provider allowlists and availability, or replace one allowlist. An empty `models` array clears it | 400 missing provider/body, or `models` is not an array of model ids; 404 unknown provider; PUT 409 `initial_model_selection_pending` |
 | `GET, PUT /api/model-presets` | Read preset summaries or choose preset/all/custom mode | 400 invalid mode or unsupported preset; 404 unknown provider; PUT 409 `initial_model_selection_pending` |
 | `PUT /api/model-settings` | Edit one routed model's capability axes in place | 400 missing provider/modelId, unknown or native/combo provider, malformed field, unknown field, non-exact model id, or an invalid default effort for the resulting ladder; 500 when the config could not be saved (live config left unchanged) |
 
@@ -854,7 +864,7 @@ keys are not returned to dashboard clients.
 | `GET /api/protocols` | Return the protocol contract version, which APIs are served (including the top-level `geminiSurface`), the protocol settings, the current policy revision, and the request features a preview understands | — |
 | `GET /api/protocols?provider=<name>` | The same body plus `provider`: `{ name, adapter, adapterSource, authMode, upstream, modelOverrides: [{ model, adapter, source }] }` — the wire the provider receives and who decided it (`hard-pin`, `operator`, `registry`, `provider-default`), with up to 64 models on a different wire (`modelOverridesTruncated: true` past that). No credential or base URL | 400 empty, repeated, over 200 characters, or control characters; 404 no provider with that name |
 | `POST /api/protocols/plan` | Preview the path a request would take: `{ "model": "...", "inbound": "responses" \| "chat" \| "messages", "features": [...] }` returns each route candidate's request and response path, delivery mode, fidelity, feature effects, and reasons | 400 invalid JSON, unknown field, model over 200 characters, unknown inbound, or more than 24 / unknown features |
-| `PATCH /api/protocols/settings` | Change protocol settings: `{ "messagesEnabled"?: boolean, "geminiEnabled"?: boolean, "unrepresentable"?: "legacy" \| "reject", "rollout"?: { ...boolean switches } }`. Returns the same body as `GET /api/protocols`. Closing Messages also sets `claudeCode.enabled` to `false` in the same save; opening it writes only `apiSurfaces.messages.enabled` | 400 invalid JSON, empty body, unknown field, wrong type, or `rollout.managedMessagesNativeOAuth` without `rollout.managedMessagesNative`; 409 configuration busy; 500 save failed (nothing changes) |
+| `PATCH /api/protocols/settings` | Change protocol settings: `{ "messagesEnabled"?: boolean, "geminiEnabled"?: boolean, "unrepresentable"?: "legacy" \| "reject", "forcedToolChoice"?: "default" \| "refuse" \| "auto", "rollout"?: { ...boolean switches } }`. Returns the same body as `GET /api/protocols`. Closing Messages also sets `claudeCode.enabled` to `false` in the same save; opening it writes only `apiSurfaces.messages.enabled` | 400 invalid JSON, empty body, unknown field, wrong type, or `rollout.managedMessagesNativeOAuth` without `rollout.managedMessagesNative`; 409 configuration busy; 500 save failed (nothing changes) |
 
 A preview is computed from configuration alone. It sends nothing to any provider, costs nothing,
 does not advance combo rotation, and is not logged. The API page in the dashboard shows the same
@@ -934,8 +944,11 @@ the preference shape.
 
 `POST /api/providers/probe-capabilities` sends a few tiny live requests to one model on one
 configured provider. It reuses the explicit completion diagnostic (`openai-chat` and
-`openai-responses` wires only, 32-token output cap, 20-second deadline per request, no retries),
-changing only the request body. A plain prompt is sent first as a baseline; one probe adds a 1x1 PNG image beside the prompt, and one probe
+`openai-responses` wires only; an effective `anthropic` wire answers `unsupported_adapter`, while
+models served through `openai-chat` or `openai-responses` relays can pass this gate and earlier
+disabled/OAuth/forward-auth checks may refuse first; 32-token output cap, 20-second deadline per
+request, no retries), changing only the request body. A plain prompt is sent first as a baseline;
+one probe adds a 1x1 PNG image beside the prompt, and one probe
 per reasoning effort adds `reasoning_effort` (Chat) or `reasoning.effort` (Responses).
 
 Request body:
@@ -1078,7 +1091,7 @@ the 503 without reporting model capacity; provider overload errors retain their 
 
 | Method and path | Purpose | Notable errors |
 | --- | --- | --- |
-| `GET /api/system/memory` | Return scalar process, heap, stream, response-state, watchdog, and active-turn metrics. Response-state diagnostics include spill-write status, consecutive failures, fixed privacy-safe failure class, and last failure/success timestamps. `spillLastWriteFailureOrigin` is `retry_returned_timeout`, `timeout_memo_refusal`, or null; cumulative `spillAclRetryReturnedTimeouts` and `spillAclTimeoutMemoRefusals` count terminal failed publications; cumulative `spillCapacityRefusals` and `spillHeadroomEvictions` count continuations refused at the spill ceiling and continuations evicted to make room for a newer one. See [Windows spill diagnostics](/troubleshooting/windows-memory/) for process-local semantics. Raw errors and paths are never returned. | — |
+| `GET /api/system/memory` | Return scalar process, heap, stream, response-state, watchdog, and active-turn metrics. `requestContainers` reports the [shared limit for very large requests](/reference/inbound-body-admission/#several-very-large-requests-at-once). Response-state diagnostics include spill-write status, consecutive failures, fixed privacy-safe failure class, and last failure/success timestamps. `spillLastWriteFailureOrigin` is `retry_returned_timeout`, `timeout_memo_refusal`, or null; cumulative `spillAclRetryReturnedTimeouts` and `spillAclTimeoutMemoRefusals` count terminal failed publications; cumulative `spillCapacityRefusals` and `spillHeadroomEvictions` count continuations refused at the spill ceiling and continuations evicted to make room for a newer one. See [Windows spill diagnostics](/troubleshooting/windows-memory/) for process-local semantics. Raw errors and paths are never returned. | — |
 | `POST /api/system/restart` | Begin a drain-aware process restart without removing client injection; optional JSON `drainGraceMs` explicitly shortens the default 60s grace | Returns 202; repeated calls report the existing grace; 400 invalid body or grace |
 | `POST /api/stop` | Stop the service, restore native Codex, remove managed Grok injection, and drain the proxy | 409 service ownership conflict; 409 `respawnable_service` when a Windows Task Scheduler wrapper could respawn the proxy and the caller is not `ocx stop` (nothing is changed); 409 `self_unload_service` when this proxy is running as the installed launchd/systemd service, because stopping the manager from inside it would end the process before native Codex is restored — run `ocx stop` instead (nothing is changed); 409 when the installed manager refuses to stop; 409 `service_state_unknown` when the Task Scheduler state cannot be read (nothing is changed; repair the query and retry), or when the Windows checked service stop does not finish within the route's cap (6 s; 4 s for a leftover wrapper of a deleted task). On Windows a request from `ocx stop` whose receipt records that the CLI already ran the checked service stop does not repeat it |
 | `GET /api/system/codex-app-server` | Report whether running Codex app-servers predate the current model catalog | — |
@@ -1421,3 +1434,5 @@ This takes effect on the **next routed `ocx claude` launch**, injecting `CLAUDE_
 Claude Code **2.1.257 or newer** is required for FORCE. Plugin and built-in agents (including Explore/Plan) and per-call model arguments are overridden. Forks and subagent skills with `model: inherit` keep the main conversation model. The main loop and Haiku/small-fast sidecars are unaffected. Existing roster files remain available.
 
 The dashboard warns about old or unknown CLI versions, unavailable targets, and either variable already present in `settings.json` → `env` (which overrides launch env). Detection is read-only and server-local: it cannot inspect another launch shell, another machine, or project-local settings. An unknown result is not proof of force support.
+
+A public listener bound to an IPv4 loopback alias (for example, `127.0.0.2`) accepts an admin token for local link management when the TCP peer is also in `127.0.0.0/8`. Recognized forwarding headers and configured proxy peers disqualify this alias path. A same-host relay that supplies neither is indistinguishable from a local client. Alias listeners still require data-plane credentials, and desktop pairing and GUI sessions keep their existing rules.

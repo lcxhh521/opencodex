@@ -22,12 +22,17 @@ Hermes exports set `extra_headers.originator` to `hermes` in the managed provide
 The classifier also accepts the native versioned `HermesAgent/` user agent. The dashboard shows
 the bounded `hermes` value as **Hermes Agent** in Usage and Logs.
 
-T3 Code and GOAT launch Codex with `CODEX_INTERNAL_ORIGINATOR_OVERRIDE` set to `T3 Code`, because
-the Codex backend picks its model catalog by originator, so their requests carry originator
-`T3 Code` and a `T3 Code/<version>` user agent. Either one is `t3code`. Codex appends the
+T3 Code, and GOAT releases before `goat2`, launch Codex with `CODEX_INTERNAL_ORIGINATOR_OVERRIDE` set
+to `T3 Code`, so their requests carry originator `T3 Code` and a `T3 Code/<version>` user agent.
+Either one is `t3code`. Codex appends the
 `initialize` clientInfo name and version to its user agent, and a `t3code` request whose user agent
 ends in `(GOAT; <version>)` is `goat`. That refinement runs after the originator and user-agent
 conflict check, so a `T3 Code` originator paired with another client's user agent stays `unknown`.
+GOAT releases that send their own originator, `goat2`, and a `goat2/<version>` user agent are `goat`
+from either header alone. The same conflict check applies, so `goat2` paired with another client's
+user agent, `T3 Code` included, stays `unknown`. With codex-cli 0.179.0 on one ChatGPT Pro account, a
+direct `/models` request returned the same 13 models for `T3 Code`, `goat2` and no originator; other
+plans and model turns were not measured.
 Plain `codex exec` sends originator `codex_exec` and a `codex_exec/<version>` user agent, which
 classify as `codex_cli`. A Remote Link Child forwards both headers to the Home unchanged
 (`src/client/link-relay.ts`, HTTP and WebSocket upgrade), so a relayed request is classified the
@@ -48,7 +53,7 @@ their HTTP request logger.
 
 Request-log rows and usage.jsonl rows carry `requestBody` (#3023): `wireBytes` as received, the `encoding` (`identity`, `zstd`, `gzip` or `deflate`), `decodedBytes`, and `receiveMs`, the reader's read, decode and parse time (#9434). `readBoundedJsonRequestBody` in `src/server/request-decompress.ts` records them in `src/server/request-body-facts.ts` once a body was read and decoded in full, into a holder keyed by the Request; `src/server/admitted-http-turn.ts` binds the holder of the request it hands to the handler to that turn's log context, so every admitted JSON data route records it and a route that reads no JSON body records nothing. `src/usage/request-body.ts` validates the field on every write and read; a row without it, or with a malformed one, keeps every other field, and a reader that predates the field drops it because `src/usage/log.ts` rebuilds rows from known fields. `/api/logs` and `ocx logs --json` show it as part of the row. Coverage: `tests/usage/request-body-log.test.ts`.
 
-Request-log rows and usage.jsonl rows from the Claude Messages ingress carry `clientDelivery` (#9692): the client's `stream` field (`true`, `false`, `omitted` or `unknown`), the downstream `mode` (`sse`, collected `json`, or `buffered_sse` for a collected answer sent to an SSE client in one piece; absent when no response body was produced and on native Anthropic passthrough, managed native Messages and the direct Antigravity lane, which do not measure delivery) and, on SSE, `textDeltas` with request-relative `firstTextMs` and `lastTextMs`. `src/server/claude-messages.ts` records the preference once the body is read. The translated SSE branch counts through the `onTextDelta` hook of `responsesSseToAnthropicSse` (`src/claude/outbound.ts`), which runs where each visible text delta is enqueued; pings, thinking, tool input and control frames never count. The shared Responses core writes the final row when it sees the upstream terminal, which can precede the last enqueued text, so `deferFinalRequestLogUntilTranslated` (`src/server/client-delivery.ts`) holds that write until the translator's `onSettled` hook reports that it finished, failed or was cancelled, then performs the ordinary write (client-close classification and link-turn release unchanged); it never waits on the client reading, and an outer owner that already intercepts keeps ownership. `src/usage/client-delivery.ts` validates the field on every write and read, and offsets appear only with a positive SSE count. No content, header or credential is recorded. The Logs detail dialog shows it as Client delivery; enqueued is not received or rendered. Coverage: `tests/claude-integration/claude-client-delivery.test.ts`.
+Request-log rows and usage.jsonl rows from the Claude Messages ingress carry `clientDelivery` (#9692): the client's `stream` field (`true`, `false`, `omitted` or `unknown`), the downstream `mode` (`sse`, collected `json`, or `buffered_sse` for a collected answer sent to an SSE client in one piece; absent when no answer response was produced and on native Anthropic passthrough, managed native Messages and the direct Antigravity lane, which do not measure delivery) and, on SSE, `textDeltas` with request-relative `firstTextMs` and `lastTextMs`. `src/server/claude-messages.ts` records the preference once the body is read. The translated SSE branch counts through the `onTextDelta` hook of `responsesSseToAnthropicSse` (`src/claude/outbound.ts`), which runs where each visible text delta is enqueued; pings, thinking, tool input and control frames never count. The shared Responses core writes the final row when it sees the upstream terminal, which can precede the last enqueued text, so `deferFinalRequestLogUntilTranslated` (`src/server/client-delivery.ts`) holds that write until the translator's `onSettled` hook reports that it finished, failed or was cancelled, then performs the ordinary write (client-close classification and link-turn release unchanged); it never waits on the client reading, and an outer owner that already intercepts keeps ownership. The same hold covers the collected-JSON branch until its body produces an answer: a buffered body whose non-SSE media type is finalized synchronously, or a successful answer parsed as JSON, records `buffered_sse` or `json` for the response the handler actually returns, while a failed or unparseable buffered body leaves `mode` absent instead of claiming `buffered_sse`. `src/usage/client-delivery.ts` validates the field on every write and read, and offsets appear only with a positive SSE count. No content, header or credential is recorded. The Logs detail dialog shows it as Client delivery; enqueued is not received or rendered. While a translated request is active, `src/server/client-delivery-live.ts` keeps a bounded (64-entry, seven-day) registry keyed by request id and derives read-time snapshots from the same live counters and timestamps, separating upstream generation (`deliverySummary.semanticBytes`, generation window) from downstream text enqueue; no message text, headers or credentials are stored or returned, and an absent counter stays unavailable while 0 is observed zero. `GET /api/logs` returns those snapshots as `active` for unfiltered and exact `requestId` reads (queries narrowed by provider, model, account, conversation, status or protocol mode omit live entries rather than widening past their row filter; authenticated admission and the cursor window are unchanged), `src/usage/client-delivery-live.ts` validates them on read, and the Logs page lists active requests while its live detail polls `GET /api/logs?requestId=...` until the final row replaces the snapshot. Coverage: `tests/claude-integration/claude-client-delivery.test.ts`, `gui/tests/logs-client-delivery-live.test.tsx`.
 
 Usage reports with an app label beyond the original roster keep the optional `apps` breakdown
 only for a reader that advertises support for each of those labels in the `ocx-apps` parameter
@@ -189,8 +194,21 @@ shared-memory sidecars are registered for uninstall when this module creates the
 existing file that classified as this projection, once they appear; a file at that path that is
 not this projection is never registered or modified. A passive management read opens an existing
 projection read-only, requires this projection's full table set rather than a coincidental meta
-table, and only uses it when it is current for the exact ledger revision; otherwise it streams,
-and it never creates, writes or registers anything. The passive read makes a single attempt and
+table, and uses it when its schema is current and its published boundary still frames the ledger,
+folding any appended suffix itself; otherwise it streams, and it never creates, writes or registers
+anything. Before choosing, it waits for Home-owned refresh work on the projection
+(`src/usage/filter-index-home-work.ts`): an active refresh in flight, or the maintenance loop in
+`src/server/usage-index-maintenance.ts`, which `inspectUsageFilterIndexHealth` and
+`refreshUsageFilterIndexForHome` let the Home run on its own timer after start and every five
+minutes. When all four filtered aggregate slots are occupied, readers that waited for Home
+can queue up to 32 callers, including duplicates, for up to two seconds each. Cancellation
+removes only that caller. The oldest remaining caller starts a passive read shared by all
+waiting callers with the same key. Admission uses each caller's monotonic deadline, even
+when a slot opens before an overdue timer runs. Overflow and expiry return the usual concurrency error.
+The Hub's key-scoped projection forwards the reader's signal to the queue. A disconnect
+withdraws only that wait and cannot cancel a scan already serving other callers.
+Concurrent folds of the same ledger range (full streaming fallbacks, or the suffix past one
+projection snapshot) join one shared pass (`src/usage/shared-ledger-scan.ts`). The passive read makes a single attempt and
 degrades to the streaming scan on any error; it does not retry. Only the active index read
 (`readUsageFilterCandidates`) retries contention on three short delays (85 ms, plus SQLite's
 250 ms busy timeout per attempt) before streaming, and runs a

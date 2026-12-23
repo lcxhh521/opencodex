@@ -1,4 +1,3 @@
-import { isValidDateTimestampMs } from "./quota-types";
 import { formatClientRetryAfter } from "../lib/client-retry-after";
 import { ConfigMutationLockError } from "../config";
 import { formatErrorResponse, formatUsageLimitReachedResponse } from "../bridge";
@@ -24,6 +23,7 @@ import { formatMainHardLockMessage, type MainHardLockRefusalDetails } from "./ma
 import { mainHardLockRetryAt } from "./main-hard-lock-retry";
 import { CODEX_RESERVE_HELPER_UNSUPPORTED_MESSAGE } from "./loopback-target";
 import type { CodexCooldownSource, CodexQuotaScope } from "./routing";
+import { isValidDateTimestampMs } from "./quota-types";
 
 export class CodexAuthContextError extends Error {
   accountId: string;

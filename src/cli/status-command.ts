@@ -184,4 +184,3 @@ export async function runStatusCommand(argv: string[]): Promise<void> {
     }
   }
 }
-

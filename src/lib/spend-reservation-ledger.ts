@@ -53,8 +53,7 @@
  *    that are re-applied to an EXISTING file rather than trusted from its creation.
  */
 
-// Type-only, so it is erased before this module has a runtime import graph at all. The
-// config SHAPE is what this file needs; the config loader is what the note above keeps out.
+// Import the configuration shape without pulling the config loader into this hot path.
 import type { OcxSpendConfig, OcxSpendScopeConfig } from "../types/config";
 import { resolvePoolAliases } from "./spend-pool-continuity";
 import { hashSpendAlias, validatePoolAliasOwners } from "./spend-pool-alias-validation";

@@ -797,7 +797,7 @@ export function setProviderRequestPacingRuntimeForTest(nextRuntime: RequestPacin
 }
 
 export function reconcileProviderRequestPacing(context: GenerationContext): number {
-  if (generationAlreadyReconciled(lastReconciledGeneration, context.generation)) return 0;
+  if (generationAlreadyReconciled(context.generation, lastReconciledGeneration)) return 0;
   let removed = 0;
   for (const [providerName, state] of pacers) {
     if (context.providerNames.has(providerName)) continue;

@@ -57,6 +57,7 @@ import {
   META_TABLE,
   REBUILD_RETRY_DELAYS_MS,
   RETAINED_WAL_LIMIT_BYTES,
+  SCHEMA_DDL,
   SQLITE_BUSY_TIMEOUT_MS,
   USAGE_FILTER_INDEX_DB_FILENAME,
   USAGE_FILTER_INDEX_INSERT_BATCH,
@@ -65,6 +66,7 @@ import {
   UsageFilterIndexHomeChangedError,
   UsageFilterIndexPageError,
   UsageFilterIndexSourceError,
+  usageFilterIndexPath,
   type IndexMeta,
   type UsageFilterCandidateRead,
   type UsageFilterIndexQuery,
@@ -80,6 +82,7 @@ export {
   UsageFilterIndexHomeChangedError,
   UsageFilterIndexPageError,
   UsageFilterIndexSourceError,
+  usageFilterIndexPath,
   type UsageFilterCandidateRead,
   type UsageFilterIndexQuery,
   type UsageFilterIndexSnapshot,
@@ -87,25 +90,6 @@ export {
   type UsageFilterQueryStats,
 };
 import { constants as sqliteConstants, Database } from "bun:sqlite";
-import {
-  append,
-  clearFilterIndexIngestPasses,
-  ingestPassesFor,
-  publish,
-  rebuild,
-  refreshWithRetry,
-  snapshotFrom,
-} from "./filter-index-ingest";
-import {
-  classifyDatabase,
-  ensureSchema,
-  metaNumber,
-  metaText,
-  readMeta,
-  recreateSchema,
-  tableNames,
-  writeMetaStatements,
-} from "./filter-index-schema";
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync } from "node:fs";
 import { getConfigDir } from "../config";
@@ -116,6 +100,7 @@ import {
   UnsafeSqlitePathError,
 } from "../lib/private-sqlite-path";
 import { hardenSecretPath } from "../lib/windows-secret-acl";
+import { isPassiveRead } from "../lib/passive-read";
 import { baseProviderLabel } from "../providers/label";
 import {
   currentUsageLogRevision,
@@ -124,6 +109,7 @@ import {
   type PersistedUsageEntry,
   type UsageLogRevision,
 } from "./log";
+import { openUsageLedger, usageLedgerStoredBytes, type UsageLedgerFile } from "./ledger-file";
 import {
   readUsageLedgerRowsAtOffsets,
   scanUsageLedgerCooperatively,
@@ -131,23 +117,18 @@ import {
   type UsageLedgerScanResult,
 } from "./ledger-scanner";
 import { USAGE_CODEX_CLIENT_LABELS, type UsageSourceFilter } from "./source-filter";
+import { trackHomeUsageFilterIndexWork } from "./filter-index-home-work";
 import { usageAttributions } from "./summary";
 import type { UsageTimeWindow } from "./time-range";
 import { holderPidMayBeAlive } from "../lib/process-holder.mjs";
 
 
 let ingestFlight: { path: string; promise: Promise<UsageFilterIndexSnapshot> } | null = null;
+const ingestPassesByPath = new Map<string, number>();
 const rebuildRequestedPaths = new Set<string>();
 /** Index paths whose kept sidecars this process has already registered for uninstall. */
 const sidecarOwnershipChecked = new Set<string>();
 let testHooks: UsageFilterIndexTestHooks | null = null;
-export function currentUsageFilterIndexTestHooks(): UsageFilterIndexTestHooks | null {
-  return testHooks;
-}
-
-export function usageFilterIndexPath(configDir: string): string {
-  return `${configDir.replace(/[\\/]+$/, "")}/${USAGE_FILTER_INDEX_DB_FILENAME}`;
-}
 
 function indexPathForCurrentHome(): string {
   return usageFilterIndexPath(getConfigDir());
@@ -159,18 +140,232 @@ function errorCode(error: unknown): unknown {
     : undefined;
 }
 
-export function isBusyError(error: unknown): boolean {
+function isBusyError(error: unknown): boolean {
   const code = errorCode(error);
   if (code === "SQLITE_BUSY" || code === "SQLITE_LOCKED") return true;
   const message = error instanceof Error ? error.message : "";
   return /database is locked|database table is locked/i.test(message);
 }
 
-export function isCorruptError(error: unknown): boolean {
+function isCorruptError(error: unknown): boolean {
   const code = errorCode(error);
   return code === "SQLITE_CORRUPT" || code === "SQLITE_NOTADB";
 }
 
+function metaText(db: Database, key: string): string {
+  const row = db.query(`SELECT value FROM ${META_TABLE} WHERE key = ?`).get(key) as
+    | { value: string }
+    | undefined;
+  return row?.value ?? "";
+}
+
+function metaNumber(db: Database, key: string): number {
+  const value = metaText(db, key);
+  if (value === "") return 0;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function setMeta(db: Database, key: string, value: string | number): void {
+  db.query(
+    `INSERT INTO ${META_TABLE} (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+  ).run(key, String(value));
+}
+
+function readMeta(db: Database): IndexMeta {
+  const path = metaText(db, META_KEYS.sourcePath);
+  const revision: UsageLogRevision | null = path
+    ? {
+      path,
+      dev: metaText(db, META_KEYS.sourceDev),
+      ino: metaText(db, META_KEYS.sourceIno),
+      birthtimeMs: metaNumber(db, META_KEYS.sourceBirthtimeMs),
+      size: metaNumber(db, META_KEYS.sourceSize),
+      mtimeMs: metaNumber(db, META_KEYS.sourceMtimeMs),
+      ctimeMs: metaNumber(db, META_KEYS.sourceCtimeMs),
+    }
+    : null;
+  const minTimestamp = metaText(db, META_KEYS.minTimestamp);
+  const maxTimestamp = metaText(db, META_KEYS.maxTimestamp);
+  return {
+    schemaVersion: metaNumber(db, META_KEYS.schemaVersion),
+    generation: metaText(db, META_KEYS.generation),
+    revision,
+    indexedOffset: metaNumber(db, META_KEYS.indexedOffset),
+    digest: metaText(db, META_KEYS.boundaryDigest),
+    indexedRows: metaNumber(db, META_KEYS.indexedRows),
+    invalidRows: metaNumber(db, META_KEYS.invalidRows),
+    oversizedRows: metaNumber(db, META_KEYS.oversizedRows),
+    minTimestamp: minTimestamp === "" ? null : Number(minTimestamp),
+    maxTimestamp: maxTimestamp === "" ? null : Number(maxTimestamp),
+    tornSuffix: tornSuffixFrom(metaText(db, META_KEYS.tornSuffix)),
+  };
+}
+
+function tornSuffixFrom(value: string): IndexMeta["tornSuffix"] {
+  return value === "none" || value === "invalid" || value === "oversized" ? value : "unknown";
+}
+
+function writeMetaStatements(db: Database, meta: IndexMeta): void {
+  setMeta(db, META_KEYS.schemaVersion, meta.schemaVersion);
+  setMeta(db, META_KEYS.generation, meta.generation);
+  setMeta(db, META_KEYS.sourcePath, meta.revision?.path ?? "");
+  setMeta(db, META_KEYS.sourceDev, meta.revision?.dev ?? "");
+  setMeta(db, META_KEYS.sourceIno, meta.revision?.ino ?? "");
+  setMeta(db, META_KEYS.sourceBirthtimeMs, meta.revision?.birthtimeMs ?? 0);
+  setMeta(db, META_KEYS.sourceSize, meta.revision?.size ?? 0);
+  setMeta(db, META_KEYS.sourceMtimeMs, meta.revision?.mtimeMs ?? 0);
+  setMeta(db, META_KEYS.sourceCtimeMs, meta.revision?.ctimeMs ?? 0);
+  setMeta(db, META_KEYS.indexedOffset, meta.indexedOffset);
+  setMeta(db, META_KEYS.boundaryDigest, meta.digest);
+  setMeta(db, META_KEYS.indexedRows, meta.indexedRows);
+  setMeta(db, META_KEYS.invalidRows, meta.invalidRows);
+  setMeta(db, META_KEYS.oversizedRows, meta.oversizedRows);
+  setMeta(db, META_KEYS.minTimestamp, meta.minTimestamp === null ? "" : meta.minTimestamp);
+  setMeta(db, META_KEYS.maxTimestamp, meta.maxTimestamp === null ? "" : meta.maxTimestamp);
+  setMeta(db, META_KEYS.tornSuffix, meta.tornSuffix);
+}
+
+function emptyMeta(generation: string): IndexMeta {
+  return {
+    schemaVersion: USAGE_FILTER_INDEX_SCHEMA_VERSION,
+    generation,
+    revision: null,
+    indexedOffset: 0,
+    digest: "",
+    indexedRows: 0,
+    invalidRows: 0,
+    oversizedRows: 0,
+    minTimestamp: null,
+    maxTimestamp: null,
+    tornSuffix: "none",
+  };
+}
+
+function tableNames(db: Database): string[] {
+  const rows = db.query(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+  ).all() as Array<{ name: string }>;
+  return rows.map(row => row.name);
+}
+
+/**
+ * `fresh` is an empty database, `ours` carries this projection's meta table, anything else is
+ * foreign. Contention is not an answer: a lock held by another writer rethrows, so the caller
+ * retries instead of classifying a projection it simply could not read yet as someone else's.
+ */
+function classifyDatabase(db: Database): "fresh" | "ours" | "foreign" {
+  let names: string[];
+  try {
+    names = tableNames(db);
+  } catch (error) {
+    if (isBusyError(error)) throw error;
+    return "foreign";
+  }
+  if (names.length === 0) return "fresh";
+  // Require a data table as well as the meta table: a foreign database that happens to use the
+  // meta table's name is not this projection and must never have its tables dropped.
+  const ours = names.includes(META_TABLE)
+    && (names.includes("usage_rows") || names.includes("usage_attributions"));
+  return ours ? "ours" : "foreign";
+}
+
+/**
+ * Create the schema in one transaction, deciding under the write lock.
+ *
+ * Two processes can both see the empty file. Created table by table, the second could observe the
+ * meta table without the data tables and classify a half-built projection as foreign, giving up
+ * the index for that request. One transaction makes the schema appear whole, and re-reading the
+ * table list under the lock adopts a schema another process finished first.
+ */
+function createSchema(db: Database): void {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const classification = classifyDatabase(db);
+    if (classification === "foreign") throw new UsageFilterIndexForeignError();
+    if (classification === "fresh") {
+      db.exec(SCHEMA_DDL);
+      const generation = randomUUID();
+      writeMetaStatements(db, emptyMeta(generation));
+      db.query("INSERT OR REPLACE INTO usage_filter_index_generations (generation, created_at) VALUES (?, ?)")
+        .run(generation, Date.now());
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch { /* the close releases the lock */ }
+    throw error;
+  }
+}
+
+/**
+ * Recreate the projection's own tables. Only called for a database already classified as
+ * ours, so a file this module did not create is never dropped.
+ *
+ * `onlyIfStale` re-reads the schema under the write lock first: two processes that both saw an
+ * outdated schema must not have the second drop the tables (and any staged rows) the first just
+ * recreated.
+ */
+function recreateSchema(db: Database, options: { onlyIfStale?: boolean } = {}): void {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    if (options.onlyIfStale && schemaIsCurrent(db)) {
+      db.exec("COMMIT");
+      return;
+    }
+    db.exec("DROP TABLE IF EXISTS usage_rows");
+    db.exec("DROP TABLE IF EXISTS usage_attributions");
+    db.exec("DROP TABLE IF EXISTS usage_filter_index_writers");
+    db.exec("DROP TABLE IF EXISTS usage_filter_index_generations");
+    db.exec(`DROP TABLE IF EXISTS ${META_TABLE}`);
+    db.exec(SCHEMA_DDL);
+    const generation = randomUUID();
+    writeMetaStatements(db, emptyMeta(generation));
+    db.query("INSERT OR REPLACE INTO usage_filter_index_generations (generation, created_at) VALUES (?, ?)")
+      .run(generation, Date.now());
+    db.exec("COMMIT");
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch { /* the close below releases the lock */ }
+    throw error;
+  }
+}
+
+function schemaIsCurrent(db: Database): boolean {
+  const tables = new Set(tableNames(db));
+  return metaNumber(db, META_KEYS.schemaVersion) === USAGE_FILTER_INDEX_SCHEMA_VERSION
+    && tables.has("usage_rows")
+    && tables.has("usage_attributions")
+    && tables.has("usage_filter_index_writers")
+    && tables.has("usage_filter_index_generations");
+}
+
+function ensureSchema(db: Database, classification: "fresh" | "ours"): void {
+  if (classification === "fresh") {
+    createSchema(db);
+    // Another process may have created the schema first; verify it like any existing one.
+  }
+  if (schemaIsCurrent(db)) return;
+  // A schema change can alter column shape, so the derived tables are recreated rather than
+  // migrated. The ledger is untouched and the next refresh rebuilds from it.
+  recreateSchema(db, { onlyIfStale: true });
+}
+
+/**
+ * Keep the WAL and shared-memory sidecars after the last connection closes.
+ *
+ * SQLite's default deletes both on the final close, so every filtered query created and removed two
+ * entries in the config directory. On Windows that churn is not free: the config directory's ACL
+ * memo is keyed on its change time, so the next config load re-ran icacls over the directory, the
+ * inherited-ACE rewrite moved usage.jsonl's ChangeTime, and both the usage aggregate and this
+ * index then rebuilt from the whole ledger. macOS's system SQLite already persists WAL; this makes
+ * every platform behave that way. Read-only connections never delete the sidecars, so only the
+ * connections that can write set it, and only after the file classified as this projection: a
+ * foreign WAL database keeps SQLite's default and leaves nothing behind.
+ *
+ * The writer also checkpoints with TRUNCATE before it closes (see refreshUsageFilterIndex), so a
+ * clean close leaves the kept WAL empty on every SQLite build: a large rebuild does not leave its
+ * bytes on disk, and no stale frames remain to replay into whatever file later sits at this path.
+ * The size limit bounds the WAL between checkpoints.
+ */
 function keepWalSidecars(db: Database): void {
   db.fileControl(sqliteConstants.SQLITE_FCNTL_PERSIST_WAL, 1);
   db.exec(`PRAGMA journal_size_limit = ${RETAINED_WAL_LIMIT_BYTES}`);
@@ -235,7 +430,7 @@ function openIndexForWrite(dir: string, path: string): Database {
 }
 
 /** Sidecars inherit the database's mode on creation; re-assert it after the first write. */
-export function hardenSidecars(path: string): void {
+function hardenSidecars(path: string): void {
   if (process.platform === "win32") return;
   for (const suffix of SQLITE_SIDECAR_SUFFIXES) {
     try { chmodSync(`${path}${suffix}`, 0o600); } catch { /* not created yet */ }
@@ -263,19 +458,544 @@ function openIndexForRead(path: string): Database {
   }
 }
 
+interface IngestResult {
+  scan: UsageLedgerScanResult;
+  rows: number;
+  minTimestamp: number | null;
+  maxTimestamp: number | null;
+}
+
+async function ingest(
+  db: Database,
+  generation: string,
+  startAtBytes: number,
+  expected: { identityKey: string; digest: string } | null,
+  onBatch?: () => void,
+  signal?: AbortSignal,
+): Promise<IngestResult> {
+  const insertRow = db.prepare(
+    "INSERT OR REPLACE INTO usage_rows (generation, byte_offset, timestamp, api_key_id, client, surface, admission_kind, unattributable) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+  );
+  const insertAttribution = db.prepare(
+    "INSERT OR REPLACE INTO usage_attributions (generation, byte_offset, provider, model) VALUES (?, ?, ?, ?)",
+  );
+  const writeBatch = (batch: Array<{ offset: number; entry: PersistedUsageEntry }>): void => {
+    for (const { offset, entry } of batch) {
+      // Normalization preserves hand-edited rows with a missing or non-numeric timestamp and
+      // a missing model. A null timestamp is selected without a window and excluded by one,
+      // exactly as the accumulator treats it.
+      const timestamp = Number.isFinite(entry.timestamp) ? entry.timestamp : null;
+      let attributions: ReturnType<typeof usageAttributions> = [];
+      try {
+        attributions = usageAttributions(entry);
+      } catch {
+        attributions = [];
+      }
+      const attributable = attributions.filter(attribution =>
+        typeof attribution.provider === "string" && typeof attribution.model === "string");
+      insertRow.run(
+        generation,
+        offset,
+        timestamp,
+        entry.apiKeyId ?? null,
+        entry.client ?? null,
+        entry.surface ?? null,
+        entry.admissionKind ?? null,
+        attributable.length === 0 ? 1 : 0,
+      );
+      for (const attribution of attributable) {
+        // Keys are derived from the same attribution helper the accumulator filters with, so
+        // the index can over-select but never reject a row the exact filter would keep.
+        insertAttribution.run(
+          generation,
+          offset,
+          baseProviderLabel(attribution.provider).toLowerCase(),
+          attribution.model.toLowerCase(),
+        );
+      }
+    }
+  };
+  /**
+   * Commit one batch under `BEGIN IMMEDIATE`.
+   *
+   * A deferred `BEGIN` that later upgrades can fail with SQLITE_BUSY without consulting the
+   * busy handler, which is exactly the shape two concurrent rebuilds produce. Taking the write
+   * lock up front makes the handler apply, and the short synchronous retry rides out a batch
+   * another process is committing.
+   */
+  const commit = (batch: Array<{ offset: number; entry: PersistedUsageEntry }>): void => {
+    for (let attempt = 0; ; attempt += 1) {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        writeBatch(batch);
+        db.exec("COMMIT");
+        onBatch?.();
+        return;
+      } catch (error) {
+        try { db.exec("ROLLBACK"); } catch { /* the transaction never started */ }
+        if (!isBusyError(error) || attempt >= BATCH_BUSY_RETRIES) throw error;
+        Bun.sleepSync(BATCH_BUSY_RETRY_MS);
+      }
+    }
+  };
+  let pending: Array<{ offset: number; entry: PersistedUsageEntry }> = [];
+  let rows = 0;
+  let minTimestamp: number | null = null;
+  let maxTimestamp: number | null = null;
+  let callbackError: unknown = null;
+  try {
+    let scan: UsageLedgerScanResult;
+    try {
+      scan = await scanUsageLedgerCooperatively({
+        startAtBytes,
+        ...(signal ? { signal } : {}),
+        ...(expected
+          ? { expectedIdentityKey: expected.identityKey, expectedProcessedThroughDigest: expected.digest }
+          : {}),
+        onEntry(entry, offset) {
+          try {
+            pending.push({ offset, entry });
+            rows += 1;
+            if (Number.isFinite(entry.timestamp)) {
+              if (minTimestamp === null || entry.timestamp < minTimestamp) minTimestamp = entry.timestamp;
+              if (maxTimestamp === null || entry.timestamp > maxTimestamp) maxTimestamp = entry.timestamp;
+            }
+            if (pending.length >= USAGE_FILTER_INDEX_INSERT_BATCH) {
+              commit(pending);
+              pending = [];
+            }
+          } catch (error) {
+            // An index write failure is not a ledger read failure; keep it classified as one.
+            callbackError = error;
+            throw error;
+          }
+        },
+      });
+    } catch (error) {
+      if (error instanceof UsageLedgerRebuildRequiredError) throw error;
+      if (callbackError !== null) throw callbackError;
+      // A stopped Home maintenance cancelled this refresh. That is the index giving up, not the
+      // ledger failing, so a reader that joined the refresh falls back to the streaming read.
+      if (signal?.aborted) throw error;
+      // A ledger read failure is the authoritative read failing, not the index: surface it.
+      throw new UsageFilterIndexSourceError(error);
+    }
+    if (pending.length > 0) commit(pending);
+    return { scan, rows, minTimestamp, maxTimestamp };
+  } finally {
+    insertRow.finalize();
+    insertAttribution.finalize();
+  }
+}
+
+function ingestPassesFor(path: string): number {
+  return ingestPassesByPath.get(path) ?? 0;
+}
+
+function bumpIngestPasses(path: string): number {
+  const next = ingestPassesFor(path) + 1;
+  ingestPassesByPath.set(path, next);
+  return next;
+}
+
+function snapshotFrom(meta: IndexMeta, ingestedRows: number, ingestPasses: number): UsageFilterIndexSnapshot {
+  return {
+    revision: meta.revision,
+    identityKey: usageLogIdentityKey(meta.revision),
+    generation: meta.generation,
+    indexedOffset: meta.indexedOffset,
+    processedThroughDigest: meta.digest,
+    indexedRows: meta.indexedRows,
+    invalidRows: meta.invalidRows,
+    oversizedRows: meta.oversizedRows,
+    tornSuffix: meta.tornSuffix,
+    minTimestamp: meta.minTimestamp,
+    maxTimestamp: meta.maxTimestamp,
+    ingestPasses,
+    ingestedRows,
+  };
+}
+
+function earlier(left: number | null, right: number | null): number | null {
+  if (left === null) return right;
+  if (right === null) return left;
+  return Math.min(left, right);
+}
+
+function later(left: number | null, right: number | null): number | null {
+  if (left === null) return right;
+  if (right === null) return left;
+  return Math.max(left, right);
+}
+
+function discardGeneration(db: Database, generation: string): void {
+  db.query("DELETE FROM usage_rows WHERE generation = ?").run(generation);
+  db.query("DELETE FROM usage_attributions WHERE generation = ?").run(generation);
+  db.query("DELETE FROM usage_filter_index_writers WHERE generation = ?").run(generation);
+  db.query("DELETE FROM usage_filter_index_generations WHERE generation = ?").run(generation);
+}
+
+/** Whether the process that staged a generation may still run: false only on ESRCH. */
+function processAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  return holderPidMayBeAlive(pid);
+}
+
+/**
+ * Record the writer that owns a staging generation.
+ *
+ * The lease is written before the first staged row and removed with the rows, so a generation
+ * with rows but no lease cannot belong to a live writer. Reclamation uses the recorded pid as
+ * owner evidence; a timestamp alone never deletes a generation whose writer is alive.
+ */
+function beginStaging(db: Database, path: string, generation: string): void {
+  // Registry and lease must become visible together: a reclaimer that saw the registry row
+  // without the lease would treat a live writer's generation as abandoned.
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const now = Date.now();
+    db.query("INSERT OR REPLACE INTO usage_filter_index_generations (generation, created_at) VALUES (?, ?)")
+      .run(generation, now);
+    testHooks?.betweenStagingWrites?.({ dbPath: path, generation });
+    db.query(
+      "INSERT OR REPLACE INTO usage_filter_index_writers (generation, pid, started_at, heartbeat_at) VALUES (?, ?, ?, ?)",
+    ).run(generation, process.pid, now, now);
+    db.exec("COMMIT");
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch { /* the close releases the lock */ }
+    throw error;
+  }
+}
+
+function heartbeatLease(db: Database, generation: string): void {
+  db.query("UPDATE usage_filter_index_writers SET heartbeat_at = ? WHERE generation = ?")
+    .run(Date.now(), generation);
+}
+
+function endLease(db: Database, generation: string): void {
+  db.query("DELETE FROM usage_filter_index_writers WHERE generation = ?").run(generation);
+}
+
+/**
+ * Remove staging generations left behind by writers that are gone.
+ *
+ * Every staging generation writes its lease before its first row and removes it with the rows,
+ * so the lease table is the complete set of in-flight generations. A generation is reclaimed
+ * only when it is not published and its recorded writer pid is dead; a live writer's staging is
+ * never touched, which is what keeps this from repeating the multi-writer row loss it cleans up
+ * after. The published generation never has a lease and is never a candidate.
+ */
+function reclaimAbandonedStaging(db: Database, path: string, published: string): void {
+  // Cheap pre-check without the write lock: most refreshes have nothing to reclaim.
+  const generations = db.query(
+    "SELECT g.generation AS generation, w.pid AS pid FROM usage_filter_index_generations g LEFT JOIN usage_filter_index_writers w ON w.generation = g.generation",
+  ).all() as Array<{ generation: string; pid: number | null }>;
+  const maybe = new Set<string>();
+  for (const entry of generations) {
+    if (entry.generation === published) continue;
+    // No lease means no live writer ever owned it; a dead pid means its writer is gone.
+    if (entry.pid === null || !processAlive(entry.pid)) maybe.add(entry.generation);
+  }
+  // A lease whose generation is no longer registered cannot belong to a live writer, because
+  // registration and the lease commit together.
+  const orphanLease = db.query(
+    "SELECT 1 AS present FROM usage_filter_index_writers WHERE generation NOT IN (SELECT generation FROM usage_filter_index_generations) LIMIT 1",
+  ).get() !== null;
+  if (maybe.size === 0 && !orphanLease) return;
+  testHooks?.betweenReclaimCheckAndLock?.({ dbPath: path, candidates: [...maybe] });
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    // Re-read under the write lock: a writer may have registered its lease, or a publish may
+    // have moved the watermark, since the pre-check. Eligibility is decided here, not outside.
+    const currentPublished = metaText(db, META_KEYS.generation);
+    for (const generation of maybe) {
+      if (generation === currentPublished) continue;
+      const lease = db.query("SELECT pid FROM usage_filter_index_writers WHERE generation = ?")
+        .get(generation) as { pid: number } | null;
+      if (lease && processAlive(lease.pid)) continue;
+      db.query("DELETE FROM usage_rows WHERE generation = ?").run(generation);
+      db.query("DELETE FROM usage_attributions WHERE generation = ?").run(generation);
+      db.query("DELETE FROM usage_filter_index_writers WHERE generation = ?").run(generation);
+      db.query("DELETE FROM usage_filter_index_generations WHERE generation = ?").run(generation);
+    }
+    // A lease whose generation is no longer registered cannot belong to a live writer:
+    // registration is atomic, so this is a leftover record rather than an active one.
+    db.query(
+      "DELETE FROM usage_filter_index_writers WHERE generation NOT IN (SELECT generation FROM usage_filter_index_generations)",
+    ).run();
+    db.exec("COMMIT");
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch { /* the close releases the lock */ }
+    throw error;
+  }
+}
+
+/** The watermark a publish must still be standing on: the generation and its cursor. */
+interface PublishFence {
+  generation: string;
+  indexedOffset: number;
+}
+
+/**
+ * Publish one consistent meta snapshot, fenced on the watermark the writer started from.
+ *
+ * The fence covers the generation and its cursor: a stale append that started at an older offset
+ * must not publish over a newer one, because that would regress the cursor and hide the rows in
+ * between until the next read. Returns false when another writer moved the watermark first; the
+ * caller then discards its staging set and retries. Pruning other generations happens here,
+ * inside the fence, and never while they may still be the rows another writer is ingesting.
+ */
+function publish(
+  db: Database,
+  fence: PublishFence,
+  next: IndexMeta,
+): boolean {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    if (metaText(db, META_KEYS.generation) !== fence.generation
+      || metaNumber(db, META_KEYS.indexedOffset) !== fence.indexedOffset) {
+      db.exec("ROLLBACK");
+      return false;
+    }
+    writeMetaStatements(db, next);
+    // A published staging generation no longer needs its writer lease.
+    endLease(db, next.generation);
+    // Delete retired generations by equality. The registry is small and known, so this never
+    // scans the row table under the write lock.
+    const retired = db.query(
+      "SELECT generation FROM usage_filter_index_generations WHERE generation <> ?",
+    ).all(next.generation) as Array<{ generation: string }>;
+    for (const { generation } of retired) {
+      if (generation === "") continue;
+      // A live writer still owns its staging generation. Its own publish will fail the fence
+      // and retry, so leaving it here is what keeps its rows from being deleted mid-ingest.
+      const liveLease = db.query("SELECT pid FROM usage_filter_index_writers WHERE generation = ?")
+        .get(generation) as { pid: number } | null;
+      if (liveLease && processAlive(liveLease.pid)) continue;
+      db.query("DELETE FROM usage_rows WHERE generation = ?").run(generation);
+      db.query("DELETE FROM usage_attributions WHERE generation = ?").run(generation);
+      db.query("DELETE FROM usage_filter_index_generations WHERE generation = ?").run(generation);
+      // Drop a dead writer's record with its generation; a live writer keeps its lease so the
+      // fence can make it retry rather than look abandoned.
+      db.query("DELETE FROM usage_filter_index_writers WHERE generation = ?").run(generation);
+    }
+    db.exec("COMMIT");
+    return true;
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch { /* the close releases the lock */ }
+    throw error;
+  }
+}
+
+function assertHomeUnchanged(dir: string): void {
+  if (getConfigDir() !== dir) throw new UsageFilterIndexHomeChangedError();
+}
+
+async function rebuild(
+  db: Database,
+  dir: string,
+  path: string,
+  prior: IndexMeta,
+  signal?: AbortSignal,
+): Promise<UsageFilterIndexSnapshot | null> {
+  const staging = randomUUID();
+  beginStaging(db, path, staging);
+  let published = false;
+  try {
+    await testHooks?.afterStagingRegistered?.({ dbPath: path, generation: staging });
+    const result = await ingest(db, staging, 0, null, () => heartbeatLease(db, staging), signal);
+    const next: IndexMeta = {
+      schemaVersion: USAGE_FILTER_INDEX_SCHEMA_VERSION,
+      generation: staging,
+      revision: result.scan.revision,
+      indexedOffset: result.scan.processedThroughBytes,
+      digest: result.scan.processedThroughDigest,
+      indexedRows: result.rows,
+      invalidRows: result.scan.invalidRows,
+      oversizedRows: result.scan.oversizedRows,
+      minTimestamp: result.minTimestamp,
+      maxTimestamp: result.maxTimestamp,
+      tornSuffix: result.scan.tornSuffix,
+    };
+    await testHooks?.beforePublish?.({
+      dbPath: path,
+      stagedGeneration: staging,
+      publishedGeneration: prior.generation,
+    });
+    // The ledger this ingest read is the live home's; publishing it under another home would
+    // mix two installations.
+    assertHomeUnchanged(dir);
+    // A stopped Home maintenance never publishes after its owner released it.
+    signal?.throwIfAborted();
+    if (!publish(db, { generation: prior.generation, indexedOffset: prior.indexedOffset }, next)) {
+      return null;
+    }
+    published = true;
+    await testHooks?.afterPublish?.({ dbPath: path, generation: staging });
+    hardenSidecars(path);
+    return snapshotFrom(next, result.rows, bumpIngestPasses(path));
+  } finally {
+    if (!published) {
+      // A failed or crashed attempt must not leave its staging behind.
+      discardGeneration(db, staging);
+      endLease(db, staging);
+    }
+  }
+}
+
+async function append(
+  db: Database,
+  dir: string,
+  path: string,
+  meta: IndexMeta,
+  signal?: AbortSignal,
+): Promise<UsageFilterIndexSnapshot | null> {
+  const result = await ingest(db, meta.generation, meta.indexedOffset, {
+    identityKey: usageLogIdentityKey(meta.revision),
+    digest: meta.digest,
+  }, undefined, signal);
+  const next: IndexMeta = {
+    ...meta,
+    revision: result.scan.revision,
+    indexedOffset: result.scan.processedThroughBytes,
+    digest: result.scan.processedThroughDigest,
+    indexedRows: meta.indexedRows + result.rows,
+    // The append re-read the suffix the previous scan left unterminated, so its old diagnostic is
+    // replaced: a line the writer has since finished must stop counting as torn.
+    invalidRows: meta.invalidRows - (meta.tornSuffix === "invalid" ? 1 : 0) + result.scan.invalidRows,
+    oversizedRows: meta.oversizedRows - (meta.tornSuffix === "oversized" ? 1 : 0) + result.scan.oversizedRows,
+    minTimestamp: earlier(meta.minTimestamp, result.minTimestamp),
+    maxTimestamp: later(meta.maxTimestamp, result.maxTimestamp),
+    tornSuffix: result.scan.tornSuffix,
+  };
+  await testHooks?.beforePublish?.({
+    dbPath: path,
+    stagedGeneration: meta.generation,
+    publishedGeneration: meta.generation,
+  });
+  assertHomeUnchanged(dir);
+  signal?.throwIfAborted();
+  if (!publish(db, { generation: meta.generation, indexedOffset: meta.indexedOffset }, next)) {
+    return null;
+  }
+  await testHooks?.afterPublish?.({ dbPath: path, generation: meta.generation });
+  hardenSidecars(path);
+  return snapshotFrom(next, result.rows, ingestPassesFor(path));
+}
+
+/**
+ * Bring the projection up to the ledger's current EOF, appending only new complete rows.
+ *
+ * A same-size file whose revision metadata moved is a rewrite or replacement, not an append,
+ * so it rebuilds. An append is verified by the scanner's boundary digest before any of its
+ * rows are retained. Returns null when another writer won the publish race.
+ */
+async function refreshOnce(
+  db: Database,
+  dir: string,
+  path: string,
+  signal?: AbortSignal,
+): Promise<UsageFilterIndexSnapshot | null> {
+  assertHomeUnchanged(dir);
+  const meta = readMeta(db);
+  reclaimAbandonedStaging(db, path, meta.generation);
+  const revision = currentUsageLogRevision();
+  if (meta.schemaVersion !== USAGE_FILTER_INDEX_SCHEMA_VERSION
+    || !meta.generation
+    || usageLogIdentityKey(meta.revision) !== usageLogIdentityKey(revision)) {
+    return rebuildOrRetry(db, dir, path, meta, signal);
+  }
+  if (revision === null) return snapshotFrom(meta, 0, ingestPassesFor(path));
+  // Growth is measured against the physical size the snapshot recorded, not the processed
+  // boundary: a torn suffix leaves the file larger than the boundary without being new content,
+  // and treating that as growth would let a same-size rewrite masquerade as an append.
+  const recordedSize = meta.revision?.size ?? 0;
+  if (revision.size < recordedSize) return rebuildOrRetry(db, dir, path, meta, signal);
+  // A projection from before the torn suffix was recorded may still count a line the writer has
+  // since finished, and an idle ledger would keep that warning forever. Only a rebuild can tell;
+  // it runs once, and a projection without diagnostics keeps its rows.
+  if (meta.tornSuffix === "unknown" && (meta.invalidRows > 0 || meta.oversizedRows > 0)) {
+    return rebuildOrRetry(db, dir, path, meta, signal);
+  }
+  if (revision.size === recordedSize) {
+    if (meta.revision && usageLogRevisionKey(meta.revision) === usageLogRevisionKey(revision)) {
+      return snapshotFrom(meta, 0, ingestPassesFor(path));
+    }
+    return rebuildOrRetry(db, dir, path, meta, signal);
+  }
+  try {
+    return await append(db, dir, path, meta, signal);
+  } catch (error) {
+    // The append suffix failed the boundary digest: the ledger was rewritten under the
+    // projection, so the answer is a full rebuild, not another attempt at the same suffix.
+    if (error instanceof UsageLedgerRebuildRequiredError) {
+      return rebuildOrRetry(db, dir, path, meta, signal);
+    }
+    throw error;
+  }
+}
+
+async function rebuildOrRetry(
+  db: Database,
+  dir: string,
+  path: string,
+  meta: IndexMeta,
+  signal?: AbortSignal,
+): Promise<UsageFilterIndexSnapshot | null> {
+  try {
+    return await rebuild(db, dir, path, meta, signal);
+  } catch (error) {
+    if (error instanceof UsageLedgerRebuildRequiredError) return null;
+    throw error;
+  }
+}
+
+async function refreshWithRetry(
+  db: Database,
+  dir: string,
+  path: string,
+  signal?: AbortSignal,
+): Promise<UsageFilterIndexSnapshot> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < MAX_REFRESH_ATTEMPTS; attempt += 1) {
+    try {
+      const snapshot = await refreshOnce(db, dir, path, signal);
+      if (snapshot) return snapshot;
+    } catch (error) {
+      if (error instanceof UsageLedgerRebuildRequiredError) {
+        lastError = error;
+        continue;
+      }
+      // A corrupt file this module owns is derived data: recreate its own tables and retry.
+      if (isCorruptError(error) && attempt === 0) {
+        try {
+          recreateSchema(db);
+          continue;
+        } catch {
+          throw error;
+        }
+      }
+      throw error;
+    }
+  }
+  throw lastError ?? new Error("usage filter index refresh did not settle");
+}
+
 async function refreshUsageFilterIndex(
   dir: string,
   path: string,
+  signal?: AbortSignal,
 ): Promise<UsageFilterIndexSnapshot> {
   if (ingestFlight?.path === path) return ingestFlight.promise;
   const promise = (async () => {
     const db = openIndexForWrite(dir, path);
     try {
       if (rebuildRequestedPaths.delete(path)) {
-        const rebuilt = await rebuild(db, dir, path, readMeta(db));
-        return rebuilt ?? await refreshWithRetry(db, dir, path);
+        const rebuilt = await rebuild(db, dir, path, readMeta(db), signal);
+        return rebuilt ?? await refreshWithRetry(db, dir, path, signal);
       }
-      return await refreshWithRetry(db, dir, path);
+      return await refreshWithRetry(db, dir, path, signal);
     } finally {
       // A reader in another process can still pin the WAL; then this checkpoint is partial (SQLite
       // reports that as a result row, not an error) and a later writer's TRUNCATE empties it once
@@ -285,6 +1005,8 @@ async function refreshUsageFilterIndex(
     }
   })();
   ingestFlight = { path, promise };
+  // A passive read waits for this instead of streaming the ledger past a projection it cannot use.
+  trackHomeUsageFilterIndexWork(path, promise);
   try {
     return await promise;
   } finally {
@@ -969,6 +1691,107 @@ export function setUsageFilterIndexTestHooksForTests(hooks: UsageFilterIndexTest
   testHooks = hooks;
 }
 
+/**
+ * What a passive read would find at the projection path, read without writing anything.
+ *
+ * `current` reports how far the ledger has grown past the published offset: a passive read
+ * streams that suffix once per keyed caller. `stale` covers everything a passive read cannot use
+ * at all -- another schema version, nothing published, a replaced ledger, unresolved diagnostics or
+ * an unreadable file -- and only an active refresh repairs it. `busy` means another writer held
+ * the file; the caller simply tries later.
+ */
+export type UsageFilterIndexHealth =
+  | { state: "missing"; ledgerBytes: number }
+  | { state: "foreign" }
+  | { state: "busy" }
+  | {
+    state: "stale";
+    reason: "schema" | "unpublished" | "ledger_replaced" | "diagnostics" | "rows_missing" | "unreadable";
+  }
+  | { state: "current"; lagBytes: number };
+
+export function inspectUsageFilterIndexHealth(): UsageFilterIndexHealth {
+  const path = indexPathForCurrentHome();
+  if (!existsSync(path)) return { state: "missing", ledgerBytes: usageLedgerStoredBytes() };
+  let ledger: UsageLedgerFile | undefined;
+  let db: Database;
+  try {
+    db = new Database(path, { readonly: true });
+  } catch (error) {
+    return isBusyError(error) ? { state: "busy" } : { state: "stale", reason: "unreadable" };
+  }
+  try {
+    // One read transaction: the meta and the row check must describe the same published state, or
+    // a sibling process publishing in between makes a healthy projection look rowless.
+    db.exec("BEGIN");
+    const classification = classifyDatabase(db);
+    if (classification === "foreign") return { state: "foreign" };
+    if (classification === "fresh") return { state: "stale", reason: "unpublished" };
+    // The stored version alone is not enough: a projection missing one of its tables is one the
+    // passive reader rejects, and the active refresh repairs it through ensureSchema.
+    if (!schemaIsCurrent(db)) return { state: "stale", reason: "schema" };
+    const meta = readMeta(db);
+    if (!meta.generation) return { state: "stale", reason: "unpublished" };
+    testHooks?.afterHealthMetaRead?.({ dbPath: path, generation: meta.generation });
+    // One open ledger for all questions, because dropped parts move the offsets.
+    try { ledger = openUsageLedger(); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    const revision = ledger?.revision() ?? null;
+    // A projection of a ledger that has since disappeared is stale; the refresh republishes it empty.
+    if (!ledger || !revision) return meta.revision ? { state: "stale", reason: "ledger_replaced" } : { state: "current", lagBytes: 0 };
+    // Mirrors refreshOnce: growth is measured against the physical size the snapshot recorded, so a
+    // shrink, or a same-size file whose revision moved, is a rewrite and needs a rebuild.
+    const recordedSize = meta.revision?.size ?? 0;
+    if (usageLogIdentityKey(meta.revision) !== usageLogIdentityKey(revision)
+      || revision.size < meta.indexedOffset
+      || revision.size < recordedSize
+      || (revision.size === recordedSize && usageLogRevisionKey(meta.revision) !== usageLogRevisionKey(revision))) {
+      return { state: "stale", reason: "ledger_replaced" };
+    }
+    if (meta.tornSuffix === "unknown" && (meta.invalidRows > 0 || meta.oversizedRows > 0)) {
+      return { state: "stale", reason: "diagnostics" };
+    }
+    // Same guard as both readers: a published generation that lost its rows is never served.
+    if (meta.indexedRows > 0 && !hasPublishedRows(db, meta.generation)) {
+      return { state: "stale", reason: "rows_missing" };
+    }
+    return { state: "current", lagBytes: ledger.storedBytes(meta.indexedOffset, revision.size) };
+  } catch (error) {
+    return isBusyError(error) ? { state: "busy" } : { state: "stale", reason: "unreadable" };
+  } finally {
+    ledger?.close();
+    try { db.exec("ROLLBACK"); } catch { /* no transaction was open */ }
+    db.close();
+  }
+}
+
+/**
+ * The Home's own refresh of its projection, for its maintenance loop: rebuilds a stale or missing
+ * projection and appends a lagging one. Joins a refresh already in flight, which keeps running for
+ * its own caller; `signal` aborts only a refresh this call started, before it publishes. Refuses to
+ * run inside a passive read, which must never write (#6959).
+ */
+export async function refreshUsageFilterIndexForHome(
+  options: { signal?: AbortSignal; rebuild?: boolean } = {},
+): Promise<UsageFilterIndexSnapshot> {
+  if (isPassiveRead()) throw new Error("a passive read cannot refresh the usage filter index");
+  options.signal?.throwIfAborted();
+  const dir = getConfigDir();
+  const path = usageFilterIndexPath(dir);
+  // A projection whose cursor still matches the ledger refreshes as unchanged; only an explicit
+  // request makes the refresh discard it.
+  if (options.rebuild) rebuildRequestedPaths.add(path);
+  const joined = ingestFlight?.path === path;
+  const refresh = refreshUsageFilterIndex(dir, path, options.signal);
+  const signal = options.signal;
+  if (!joined || !signal) return refresh;
+  // A refresh an active read started keeps running for that read; a stopped loop just stops waiting.
+  return new Promise<UsageFilterIndexSnapshot>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    refresh.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
+}
+
 /** Discard the projection on the next refresh; used when an offset no longer frames a row. */
 export function requestUsageFilterIndexRebuild(): void {
   rebuildRequestedPaths.add(indexPathForCurrentHome());
@@ -977,7 +1800,7 @@ export function requestUsageFilterIndexRebuild(): void {
 /** Test-only process-state reset for isolated harnesses. */
 export function resetUsageFilterIndexForTests(): void {
   ingestFlight = null;
-  clearFilterIndexIngestPasses();
+  ingestPassesByPath.clear();
   rebuildRequestedPaths.clear();
   sidecarOwnershipChecked.clear();
   testHooks = null;

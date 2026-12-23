@@ -1,8 +1,10 @@
+import { rethrowRequestContainerCapacity } from "../request-container-budget";
 import { messagesUnknownEndpointMessage } from "../../lib/messages-error-body";
 import type { Server, ServerWebSocket } from "bun";
 import {
   claudeInterceptRouteAllowed,
   trustedLoopbackForIngress,
+  trustedLoopbackForManagement,
   type ServeOptionsContext,
 } from "./serve-contract";
 import { serveDiscoveredModels } from "./serve-models-route";
@@ -716,7 +718,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
             return withManagementCors(Response.json({ error: "hub relay enrollment required" }, { status: 401 }), req, config);
           }
           const enrollment = keyId ? { keyId, stillAdmitted: () => managementPrincipal(req, managementAuth, config) === "hub-relay-read" } : undefined;
-          const response = await dispatchPassiveManagementRead(req.method, target, config, requestManagementApiDeps, undefined, { enrollment }, req.headers.get("accept"));
+          const response = await dispatchPassiveManagementRead(req.method, target, config, requestManagementApiDeps, undefined, { enrollment }, req.headers.get("accept"), req.signal);
           return withManagementCors(response, req, config);
         }
         if (url.pathname === GUI_PAIR_PATH || url.pathname === DESKTOP_GUI_PAIR_PATH) {
@@ -743,9 +745,8 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           }
         }
         const mgmtResponse = await handleManagementAPI(req, url, config, requestManagementApiDeps, principal, managementSessionControl, {
-          trustedLoopback: trustedLoopbackForIngress(ingress, config.hostname ?? "127.0.0.1")
-            && (!url.pathname.startsWith("/api/codex/desktop-compatibility/")
-              || ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(requestServer.requestIP(req)?.address ?? "")),
+          trustedLoopback: trustedLoopbackForManagement(ingress, config.hostname ?? "127.0.0.1", url.pathname, principal, { peer: requestServer.requestIP(req)?.address, headers: req.headers, declaredProxy: config.dashboardTrustedProxy })
+            && (!url.pathname.startsWith("/api/codex/desktop-compatibility/") || ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(requestServer.requestIP(req)?.address ?? "")),
           guiSessionIssuance: managementSessionIssuance(req, managementAuth),
         });
         // A local read capability authenticates the request; sign its single-use nonce so the
@@ -966,6 +967,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
               onRequestBodyRead: () => disableResponsesRequestTimeout(req, requestServer),
             }));
           } catch (error) {
+            rethrowRequestContainerCapacity(error);
             response = reasoningArchiveErrorResponse(error)
               ?? formatErrorResponse(500, "server_error", "Unexpected compact request failure");
           }
@@ -1173,6 +1175,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
               },
             }));
           } catch (error) {
+            rethrowRequestContainerCapacity(error);
             const archiveError = reasoningArchiveErrorResponse(error);
             if (archiveError) return withRequestLogId(
               withCors(responseWithDeferredRequestLog(archiveError, requestId, start, logCtx), req, policy), requestId,
@@ -1188,7 +1191,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           }
           return withRequestLogId(
             withCors(responseWithDeferredRequestLog(response, requestId, start, logCtx), req, policy),
-            requestId,
+            requestId, true,
           );
         }, { requestId, start, logCtx });
       }

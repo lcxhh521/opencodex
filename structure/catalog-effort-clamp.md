@@ -4,12 +4,71 @@
 efforts. This projection runs on each sync; its diagnostic is an observation, not a heartbeat.
 
 The CLI probe, retained sync and convergence pair each bundled catalog with its runtime version.
+For downloaded catalogs, Codex 0.138.0 and newer accept nonempty custom effort names; earlier
+versions and unknown versions use the observed closed ladder. Empty names are never accepted.
+A prerelease of 0.138.0 is older than the release. Each recovery candidate uses its own version.
+The clamp for catalogs written locally follows the same version rule for new level names,
+also when the runtime reported no levels at all. Known levels stay unchanged in that case. The row of
+Codex's own reviewer keeps every known level and loses only a new one that this Codex cannot load.
+
+A level name without a known rank (`isNewReasoningLevel` in `src/reasoning-effort.ts`, #10031) stays in
+live lists, configured lists and catalog rows, after the known levels. It never takes part in ranking.
+A list that came from OpenCodex or a public catalog gains the new levels the live list reports and loses
+none. A list the user wrote, an empty one and a level the provider refused stay as they are. A known
+level is not added, because a shipped list can leave it out on purpose. Adding a
+provider from a preset saves a copy of its lists, so `src/providers/data/shipped-reasoning-lists.json`
+records every list a release had built in. A saved list on that record counts as OpenCodex's own, unless
+`modelReasoningEffortsAuthoritative` is set or the model appears in `userReasoningEffortModels` (`captureUserReasoningLists` in
+`src/codex/catalog/model-hints.ts`). After changing a built-in list, run `bun run reasoning:lists`.
+`src/providers/data/shipped-reasoning-sets.json` keeps each release's list, map and default together.
+At startup, `src/providers/stale-reasoning-list-migration.ts` replaces an old saved combination only
+for an API-key row on its unique original registry destination. Marked, authoritative, probed,
+empty and combinations that match no release stay unchanged. An absent map matches only a release
+whose seed or API-key login omitted it; an absent default can come from API-key login. The startup
+repair rechecks under the config lock.
+The one-time Z.AI move (`src/server/zai-responses-startup.ts`) applies the same repair to the row it
+moves, in the same save, because the general repair runs earlier and skips the old address.
+`src/providers/user-reasoning-ladders.ts` decides which writes count as a user choice: one model's
+explicit write always does, a whole row or field only for lists that differ from what they replace.
+The settings API and the command line save a new level and return a notice when no list confirms it.
+Before a request is built, `src/server/new-reasoning-level.ts` checks it against the target model:
+- A level the user configured for the model, or that the provider's live list has in the provider's
+  own words, is sent.
+- With a loaded live list, or a provider without one, a level in neither list is left out. The request
+  log shows it as `<level>->none`.
+- A configured empty list says that the model has no levels, also against the live list. A `modelReasoningEffortMap` entry for the
+  level counts as listing it. An empty list from discovery carries no information.
+- An effort cap replaces a new level, because nothing shows that it is within the ceiling.
+- Without such evidence, and for ChatGPT passthrough, the request stays as it was. Before discovery
+  has run, the built-in list alone proves nothing.
+- A Claude model that takes a token budget gets the medium one for a new level. The request log keeps the
+  requested name and shows `medium` with the budget that was sent.
+- Ollama and Kiro send a listed new level as written. An unlisted one that still reaches them is refused.
+Requests translated from Claude or Chat Completions to another protocol still drop unknown names.
+See `tests/responses/responses-new-reasoning-level.test.ts`.
+
+When no installed Codex can read a downloaded catalog, connect and sync write a copy without the
+levels it cannot use (`src/client/catalog-adjustment.ts`). Installed-runtime recovery always comes first.
+- A row keeps its other levels and fields. A row without a usable level is left out.
+- A removed default becomes the highest remaining level at or below it, or at or below `medium` when
+  its order is unknown, and otherwise the lowest remaining level. It is never left out, because Codex
+  shows a missing default as `none` and its model picker sends that value.
+- The copy records the change in the top-level `opencodex_adjusted` field, which Codex ignores. The
+  user is told when that record differs from the one in the installed catalog.
+- The Hub's catalog is not changed. Each sync downloads it in full, so an upgraded Codex gets it back.
+- A row with a missing or malformed level list, or with an empty level name, makes every Codex reject
+  the whole file. Only that row is left out, the user is told which one, and no other Codex is searched
+  for it. A catalog without a usable model is still refused.
+- A Codex that could not be asked for its levels or version loses only level names that are new to
+  OpenCodex. The record then has `unknownCodex`, and no other Codex is searched.
+See `tests/clients/client-catalog-adjustment.test.ts`.
+
 Codex 0.177.0 and newer understand the Persistent turn budget even when the bundled rows predate
 GPT-6.3 Astra. A nonempty observed ladder on those versions therefore accepts `persistent` for
 both sync and client compatibility checks. Accepting `persistent` in the supported set does not
 add `persistent` to arbitrary models; for older or unknown versions, a nonempty ladder that omits
 `persistent` makes a downloaded catalog using it incompatible, while an absent bundle or one
-listing no efforts keeps client compatibility `unverified`.
+listing no efforts keeps client compatibility `unverified`. Known levels are then written unchanged.
 
 On macOS, both full and fast discovery add a probe for the native executable at
 `Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex` only when a saved non-app
@@ -77,7 +136,30 @@ Routed rows advertise Persistent only when the provider's per-model ladder expli
 and the matching native pin supplies valid Persistent metadata. Only the two Persistent message
 fields are copied, and the runtime compatibility clamp removes the level on older clients.
 
-`persistEffortClamp` in `src/codex/runtime-clamp.ts` compares the existing diagnostic's runtime path and
+## Claude Code Persistent turns
+
+Claude Code has no Persistent effort, so `src/claude/persistent-mode.ts` gives the Claude ingress
+two ways to ask for it: a `<selector>--persistent` model id and `persistent` in the generated-agent
+effort directive. The suffix is decoded only when the full id names no real model (a model-map
+entry, a Desktop alias, a native catalog row, or an id `knownEffortRowIds` in
+`src/server/effort-row.ts` reserves from the synthetic suffix grammars, model aliases included) and
+the router's destination for the base (`previewRouteModel`, with the same
+`resolveWireProtocolOverride` the Messages send path applies) can run Persistent by the same rule as
+`supportsPersistent`, `noReasoningModels` included. Discovery lists
+the sibling only for readable native ids that the catalog pins with Persistent.
+
+The Persistent texts are added per physical attempt, not at ingress. On an Anthropic Messages turn
+(`_anthropicInbound`) bound for the canonical ChatGPT destination,
+`src/adapters/openai-responses/persistent-mode-input.ts` adds the pinned `persistent_instructions`
+and turn-budget developer messages after the leading developer messages only when the final wire
+effort is `disabled`. A combo child or policy-fallback hop therefore receives the texts exactly when
+it sends Persistent. The deadline starts at the current refresh window so the prefix stays
+cacheable, and `count_tokens` appends the same texts when the destination supports Persistent.
+`tests/claude-integration/claude-persistent-mode.test.ts`,
+`tests/claude-integration/claude-messages-persistent-effort.test.ts` and
+`tests/responses/persistent-mode-input.test.ts` cover decoding, collisions, placement and parity.
+
+`persistEffortClamp` in `src/codex/runtime.ts` compares the existing diagnostic's runtime path and
 version and the order-independent sets of removed efforts and affected models before writing.
 An unchanged observation preserves file bytes and its timestamp and returns false; a new nonempty
 observation is atomically persisted and returns true. An empty or absent diagnostic clears the

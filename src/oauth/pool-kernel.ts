@@ -292,7 +292,7 @@ export function clearPoolRotationState(poolKey?: string): void {
 }
 
 export function reconcilePoolRotationState(context: GenerationContext): number {
-  if (generationAlreadyReconciled(lastReconciledGeneration, context.generation)) return 0;
+  if (generationAlreadyReconciled(context.generation, lastReconciledGeneration)) return 0;
   const anthropicIds = new Map<AnthropicInstanceId, Set<string>>();
   // Live account ids per generic OAuth provider, built from the same
   // `provider\0id` roster the Anthropic pass already walks. Without this the

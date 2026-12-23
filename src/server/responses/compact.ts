@@ -186,6 +186,7 @@ import {
 import { hardLockSideRerouteForCompact } from "./hard-lock-side-reroute";
 import { isUsageDebugEnabled } from "../../usage/debug";
 import {
+  markInternalRequestBody,
   readJsonRequestBody,
   resolveInboundBodyLimitBytes,
   DecompressedBodyTooLargeError,
@@ -220,6 +221,7 @@ import {
   usageFromResponsesPayload,
   type RequestLogContext,
 } from "../request-log";
+import { withSyntheticReplayRefusalLog } from "../request-log-failure-detail";
 import { noteCredentialAttemptSend, sealCredentialRefusal } from "../credential-recovery-attempt";
 import type { AttemptRecoveryKind } from "../../usage/log";
 import {
@@ -253,6 +255,7 @@ import { redactHostedImageDisplayPaths } from "../responses-hosted-image-display
 import { warnEagerCodexToolCatalog } from "./codex-tool-catalog";
 import { compactHandoffRoute, forgetCompactHandoffRoute, rememberCompactHandoffRoute } from "./compact-handoff-route";
 import { runInTurnReplayIngress } from "../../lib/turn-replay-gate";
+
 export { bufferCompactResponse, COMPACT_RESPONSE_MAX_BYTES, compactResponseTooLargeError } from "./compact-response-body";
 export {
   clearCompactHandoffRoutesForTests,
@@ -293,7 +296,7 @@ export function handleResponsesCompact(
   options: HandleResponsesCompactOptions = {},
 ): Promise<Response> {
   // One replay seal for every send of this logical compact (src/lib/turn-replay-gate.ts).
-  return runInTurnReplayIngress(() => handleResponsesCompactInTurn(req, config, logCtx, turnAdmissionLease, admission, options));
+  return runInTurnReplayIngress(() => withSyntheticReplayRefusalLog(logCtx, () => handleResponsesCompactInTurn(req, config, logCtx, turnAdmissionLease, admission, options)));
 }
 
 async function handleResponsesCompactInTurn(
@@ -1509,7 +1512,7 @@ async function handleResponsesCompactInTurn(
         try {
           // The same logical request carries the original ceiling and spend observer.
           const fallback = await handleResponsesCompact(
-            fallbackReq,
+            markInternalRequestBody(fallbackReq),
             config,
             logCtx,
             turnAdmissionLease,
@@ -1592,7 +1595,7 @@ async function handleResponsesCompactInTurn(
       headers: internalHeaders,
       body: JSON.stringify(internalBody),
     });
-    linkRequestSessionLane(req, internalReq);
+    linkRequestSessionLane(req, markInternalRequestBody(internalReq));
     // The routed compaction turn is a handoff inside the same logical request, so it draws the
     // REMAINDER. Minting here is what let a native attempt spend three sends and the routed
     // fallback spend four more.

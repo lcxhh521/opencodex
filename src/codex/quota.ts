@@ -11,14 +11,14 @@ import { codexPlanKey, isThirtyDayOnlyCodexPlan } from "./plan";
 import { stampCodexQuotaUsageObservation } from "./quota-observation-freshness";
 import { observeCodexLowQuota } from "./low-quota-observer";
 import { MAIN_CODEX_ACCOUNT_ID } from "./account-id";
-import { getObservedMainQuotaIdentityKey, mainDecisionQuotaWriterGeneration, isMainQuotaWriterLive, type MainQuotaWriter } from "./main-account-cache";
+import { getObservedMainQuotaIdentityKey, getMainQuotaCredentialGeneration, mainDecisionQuotaWriterGeneration, isMainQuotaWriterLive, type MainQuotaWriter } from "./main-account-cache";
 import { observeMainHardLockOverrideReading, type MainHardLockResetEvidence } from "./main-account-hard-lock-override";
 
-import { CodexQuotaHistory, QUOTA_HISTORY_LIMITS, type QuotaHistoryWindow } from "./quota-history";
+import { CodexQuotaHistory, QUOTA_HISTORY_LIMITS, type QuotaHistoryWindow, type ReadonlyQuotaHistorySample } from "./quota-history";
 import { isPoolQuotaWriterLive, poolQuotaHistoryIdentity, poolQuotaHistoryIdentityOf } from "./account-store";
 import type { CodexAccountCredentialRecord } from "../types";
 import { detectWeeklyWindowConflicts, type WeeklyWindowConflict } from "./quota-window-conflict";
-import { CODEX_EXHAUSTED_USAGE_PERCENT, MAIN_ACCOUNT_HARD_LOCK_MIN_PERCENT, hasSpendableCodexCredits, resetAtToMs, validResetAtToMs } from "./quota-types";
+import { CODEX_CAPACITY_MAX_QUOTA_AGE_MS, CODEX_EXHAUSTED_USAGE_PERCENT, MAIN_ACCOUNT_HARD_LOCK_MIN_PERCENT, hasSpendableCodexCredits, resetAtToMs, validResetAtToMs } from "./quota-types";
 import type { PoolQuotaWriter, StoredAccountQuota, WhamUsageResponse, WhamUsageWindow } from "./quota-types";
 import { generationAlreadyReconciled, generationWriterMayCommit } from "../lib/generation-fence";
 
@@ -36,11 +36,15 @@ const QUOTA_PERSIST_MAX_DEFERRAL_MS = 1_000;
 type QuotaDiskFile = {
   version: 1;
   quotas: Record<string, StoredAccountQuota>;
+  poolShortWindowEvidence?: Record<string, PoolShortWindowEvidence>;
+  /** Only brings a topology read forward, so it needs no credential identity. */
+  poolTopologyUnknownAt?: Record<string, number>;
   mainPolicyQuota?: MainPolicyQuota;
   history?: ReturnType<CodexQuotaHistory["serialize"]>;
 };
 
 type MainPolicyQuota = { identityKey: string; quota: StoredAccountQuota };
+type PoolShortWindowEvidence = { identity: string; observedAt: number };
 /** Fresh WHAM topology proof is consumed by the merge, never retained in a cache or DTO. */
 type MainPolicyQuotaObservation = Omit<StoredAccountQuota, "updatedAt"> & { shortWindowAbsent?: true; monthlyWindowAbsent?: true };
 // Keep topology metadata out of the public policy-observation shape.
@@ -109,12 +113,16 @@ function shortOnlyProofIsLive(accountId: string, proof: ShortOnlyProof): boolean
     ? proof.mainWriter !== undefined && isMainQuotaWriterLive(proof.mainWriter)
     : proof.poolIdentity !== undefined && poolQuotaHistoryIdentity(accountId) === proof.poolIdentity;
 }
+const poolShortWindowEvidence = new WeakMap<StoredAccountQuota, PoolShortWindowEvidence>();
+const mainShortWindowEvidence = new WeakMap<StoredAccountQuota, { generation: number; observedAt: number }>();
+/** When a pool WHAM read last left the topology unknown. Header usage updates must not hide that a read is due. */
+const poolTopologyUnknownAt = new WeakMap<StoredAccountQuota, number>();
 const quotaHistory = new CodexQuotaHistory();
 let lastReconciledGeneration = 0;
 let liveAccountIds = new Set<string>();
 
 function mayCommitAccountQuota(accountId: string, writerGeneration: number): boolean {
-  return generationWriterMayCommit(lastReconciledGeneration, writerGeneration, liveAccountIds.has(accountId));
+  return generationWriterMayCommit(writerGeneration, lastReconciledGeneration, () => liveAccountIds.has(accountId));
 }
 
 // Valid upstream percentages are normalized to 0..100. Keep "unknown" outside that domain so an
@@ -461,7 +469,25 @@ export function setAccountQuotaFromParsed(
     && wham.dispatchSequence < revokedSequence;
   quota = withoutInvalidResetTimes(withoutRetiredCodexQuota(quota));
   policyQuota = withoutInvalidResetTimes(withoutRetiredCodexQuota(policyQuota));
-  if (!quota || (!snapshotHasUsage(quota) && !snapshotHasCredits(quota))) return acceptedTopology;
+  if (!quota || (!snapshotHasUsage(quota) && !snapshotHasCredits(quota))) {
+    // A complete WHAM read with no usable figures still supersedes absence proof.
+    // Keep the last usable usage without retaining its topology assertion.
+    if (wham && mayRevokeTopology) {
+      hydrateAccountQuotasFromDisk();
+      const previous = accountQuota.get(accountId);
+      if (previous?.shortWindowAbsent === true) {
+        const { shortWindowAbsent: _absent, ...retained } = previous;
+        const unproven = stampCodexQuotaUsageObservation(retained, {}, previous);
+        accountQuota.set(accountId, unproven);
+        if (!isMain) poolTopologyUnknownAt.set(unproven, Date.now());
+        schedulePersistAccountQuotas();
+      } else if (previous && poolTopologyUnknownAt.has(previous)) {
+        poolTopologyUnknownAt.set(previous, Date.now());
+        schedulePersistAccountQuotas();
+      }
+    }
+    return acceptedTopology;
+  }
   hydrateAccountQuotasFromDisk();
   const legacyExisting = accountQuota.get(accountId);
   const updatedAt = Date.now();
@@ -472,6 +498,7 @@ export function setAccountQuotaFromParsed(
     publishCodexDecisionQuota(accountId, historyEvidence.writer.credentialGeneration, historyEvidence.raw, historyEvidence.observedAt, "codex", historyEvidence.source === "response-header");
     quotaHistory.append(historyEvidence.writer, { observedAt: historyEvidence.observedAt, source: historyEvidence.source,
       credentialGeneration: historyEvidence.writer.credentialGeneration, windows: historyWindows(historyEvidence.raw),
+      ...(historyEvidence.source === "wham" && policyQuota?.shortWindowAbsent === true ? { shortWindowAbsent: true as const } : {}),
     }, updatedAt);
   }
   // Rotation shares validated main-window retirement, but never inherits policy-only
@@ -485,7 +512,7 @@ export function setAccountQuotaFromParsed(
   // Monthly-window absence (#8067) comes from the same complete topology and needs the same proof.
   const displayQuota: MainPolicyQuotaObservation = {
     ...quota,
-    ...(mayRetireShort && policyQuota?.shortWindowAbsent === true ? { shortWindowAbsent: true as const } : {}),
+    shortWindowAbsent: mayRetireShort ? policyQuota?.shortWindowAbsent : undefined,
     ...(mayRetireShort && policyQuota?.monthlyWindowAbsent === true ? { monthlyWindowAbsent: true as const } : {}),
   };
   const next = mergeAccountQuota(displayQuota, legacyExisting, updatedAt);
@@ -499,6 +526,34 @@ export function setAccountQuotaFromParsed(
       ...(isMain ? { mainWriter } : { poolIdentity: historyEvidence?.writer.historyIdentity ?? poolQuotaHistoryIdentity(accountId) }),
     });
   } else if (proof && !shortOnlyProofIsLive(accountId, proof)) shortOnlyProofs.delete(accountId);
+  if (!isMain && next.shortWindowAbsent === true) {
+    const identity = historyEvidence?.writer.historyIdentity ?? poolQuotaHistoryIdentity(accountId);
+    if (identity !== undefined) poolShortWindowEvidence.set(next, { identity, observedAt: historyEvidence?.observedAt ?? updatedAt });
+  } else if (!isMain && legacyExisting && historyEvidence?.source === "response-header" && livePoolEvidence && !snapshotHasShort(quota)) {
+    // A header can update usage without saying anything about absent windows. Keep the original
+    // WHAM evidence clock, and never feed this carried display flag back into tuple retirement.
+    const evidence = poolShortWindowEvidence.get(legacyExisting);
+    if (evidence?.identity === historyEvidence.writer.historyIdentity) {
+      next.shortWindowAbsent = true;
+      poolShortWindowEvidence.set(next, evidence);
+    }
+  }
+  // Only a WHAM read that reports a window settles an owed topology read. A credits-only one
+  // restarts its clock, like an empty one. Headers keep it.
+  const topologyUnknownAt = legacyExisting && poolTopologyUnknownAt.get(legacyExisting);
+  const whamRead = wham !== undefined && mayRevokeTopology;
+  if (topologyUnknownAt !== undefined && !(whamRead && snapshotHasUsage(quota))) {
+    poolTopologyUnknownAt.set(next, whamRead ? updatedAt : topologyUnknownAt);
+  }
+  if (isMain && mainWriter) {
+    if (wham && next.shortWindowAbsent === true) {
+      mainShortWindowEvidence.set(next, { generation: getMainQuotaCredentialGeneration(), observedAt: updatedAt });
+    } else if (!wham && legacyExisting && !snapshotHasShort(quota) && hasCurrentMainShortWindowAbsence()) {
+      // Same rule as the pool branch above: a partial header keeps the original WHAM evidence clock.
+      next.shortWindowAbsent = true;
+      mainShortWindowEvidence.set(next, mainShortWindowEvidence.get(legacyExisting)!);
+    }
+  }
   accountQuota.set(accountId, next);
   if (isMain) {
     if (mainWriter && policyQuota && snapshotHasUsage(policyQuota)) {
@@ -665,6 +720,8 @@ function mergeAccountQuota(
     // and carrying it republishes updatedAt, which is exactly what kept a Spark-polluted Pro
     // row alive past the six-hour disk TTL that #4122 expected to expire it.
     assignCarriedShort(next, existing, updatedAt, policyEvidence);
+  } else if (!policyEvidence) {
+    next.shortWindowAbsent = true;
   }
 
   if (snapshotHasCustom(quota)) next.customWindows = quota.customWindows;
@@ -1062,6 +1119,16 @@ function hydrateAccountQuotasFromDisk(): void {
       if (now - quota.updatedAt > QUOTA_DISK_MAX_AGE_MS) continue;
       const retained = withoutInvalidResetTimes(withoutRetiredCodexQuota(quota));
       if (!retained) continue;
+      const evidence = parsed.poolShortWindowEvidence?.[accountId];
+      if (retained.shortWindowAbsent === true && typeof evidence?.identity === "string" && Number.isFinite(evidence.observedAt)) {
+        poolShortWindowEvidence.set(retained, evidence);
+      }
+      const topologyDebts = parsed.poolTopologyUnknownAt;
+      // A time that cannot be right, such as one after a clock correction, means due now.
+      if (topologyDebts && Object.hasOwn(topologyDebts, accountId)) {
+        const unknownAt: unknown = topologyDebts[accountId];
+        poolTopologyUnknownAt.set(retained, typeof unknownAt === "number" && unknownAt >= 0 && unknownAt <= now ? unknownAt : 0);
+      }
       if (!accountQuota.has(accountId)) accountQuota.set(accountId, retained);
     }
   } catch {
@@ -1085,12 +1152,20 @@ function schedulePersistAccountQuotas(): void {
     persistWrite = withConfigDirHardeningSettled(dir, () => {
       if (generation !== persistGeneration) return;
       const quotas: Record<string, StoredAccountQuota> = {};
+      const shortEvidence: Record<string, PoolShortWindowEvidence> = {};
+      const topologyUnknownAt: Record<string, number> = {};
       for (const [accountId, quota] of accountQuota.entries()) {
         quotas[accountId] = quota;
+        const evidence = poolShortWindowEvidence.get(quota);
+        if (evidence !== undefined) shortEvidence[accountId] = evidence;
+        const unknownAt = poolTopologyUnknownAt.get(quota);
+        if (unknownAt !== undefined) topologyUnknownAt[accountId] = unknownAt;
       }
       const body: QuotaDiskFile = {
         version: 1,
         quotas,
+        ...(Object.keys(shortEvidence).length > 0 ? { poolShortWindowEvidence: shortEvidence } : {}),
+        ...(Object.keys(topologyUnknownAt).length > 0 ? { poolTopologyUnknownAt: topologyUnknownAt } : {}),
         ...(mainPolicyQuota ? { mainPolicyQuota } : {}),
         history: quotaHistory.serialize(),
       };
@@ -1109,6 +1184,38 @@ export function getAccountQuota(accountId: string): StoredAccountQuota | null {
   if (proof && shortOnlyProofIsLive(accountId, proof)) return { ...quota, shortOnlyObservedAt: proof.observedAt };
   // A persisted snapshot alone cannot establish the current credential identity.
   return quota.shortOnlyObservedAt === undefined ? quota : { ...quota, shortOnlyObservedAt: undefined };
+}
+
+/** Main absence requires a WHAM observation in this process under the current credential. */
+export function hasCurrentMainShortWindowAbsence(): boolean {
+  hydrateAccountQuotasFromDisk();
+  const quota = accountQuota.get(MAIN_CODEX_ACCOUNT_ID);
+  const evidence = quota && mainShortWindowEvidence.get(quota);
+  return !!evidence && quota.shortWindowAbsent === true
+    && evidence.generation === getMainQuotaCredentialGeneration() && isCurrentCapacityEvidence(evidence.observedAt);
+}
+
+function isCurrentCapacityEvidence(observedAt: number): boolean {
+  const age = Date.now() - observedAt;
+  return age >= 0 && age <= CODEX_CAPACITY_MAX_QUOTA_AGE_MS;
+}
+
+function poolShortWindowObservedAt(quota: StoredAccountQuota, record: CodexAccountCredentialRecord | null): number | undefined {
+  const evidence = poolShortWindowEvidence.get(quota);
+  return quota.shortWindowAbsent === true && evidence && evidence.identity === poolQuotaHistoryIdentityOf(record)
+    ? evidence.observedAt
+    : undefined;
+}
+
+export function hasCurrentPoolShortWindowAbsence(quota: StoredAccountQuota, record: CodexAccountCredentialRecord | null): boolean {
+  const observedAt = poolShortWindowObservedAt(quota, record);
+  return observedAt !== undefined && isCurrentCapacityEvidence(observedAt);
+}
+
+/** Partial headers can renew usage, but cannot postpone the next topology read. */
+export function poolQuotaRefreshObservedAt(quota: StoredAccountQuota, record: CodexAccountCredentialRecord | null): number {
+  const observedAt = poolShortWindowObservedAt(quota, record) ?? poolTopologyUnknownAt.get(quota);
+  return observedAt === undefined ? quota.updatedAt : Math.min(quota.updatedAt, observedAt);
 }
 
 /** No physical-auth reads; unrelated legacy quota consumers cannot mutate this evidence. */
@@ -1219,7 +1326,7 @@ export function clearAccountQuota(accountId?: string): void {
 }
 
 export function reconcileCodexQuotaAccounts(context: GenerationContext): number {
-  if (generationAlreadyReconciled(lastReconciledGeneration, context.generation)) return 0;
+  if (generationAlreadyReconciled(context.generation, lastReconciledGeneration)) return 0;
   hydrateAccountQuotasFromDisk();
   let removed = quotaHistory.reconcile(context.codexAccountIds);
   for (const accountId of accountQuota.keys()) {
@@ -1593,7 +1700,7 @@ function readQuotaCacheBounded(path: string): string {
 export function getAccountQuotaHistory(accountId: string, limit: number = QUOTA_HISTORY_LIMITS.perAccount) {
   hydrateAccountQuotasFromDisk();
   const result = quotaHistory.read(accountId, poolQuotaHistoryIdentity(accountId), Date.now(), limit);
-  return { observations: result.samples.map(({ credentialGeneration: _generation, ...sample }) => sample),
+  return { observations: result.samples.map(({ credentialGeneration: _generation, shortWindowAbsent: _absent, ...sample }) => sample),
     truncated: result.truncated, retention: { maxObservations: QUOTA_HISTORY_LIMITS.perAccount, maxAgeDays: 30 } };
 }
 
@@ -1605,6 +1712,12 @@ export function getAccountQuotaHistory(accountId: string, limit: number = QUOTA_
 export function latestCodexQuotaObservationSource(accountId: string): "wham" | "response-header" | undefined {
   hydrateAccountQuotasFromDisk();
   return quotaHistory.peekLatestSource(accountId, poolQuotaHistoryIdentity(accountId));
+}
+
+/** No quota probe, pruning or generation stripping. Only the latest pair is needed. */
+export function recentPoolActivationSamples(accountId: string, historyIdentity: string | undefined) {
+  hydrateAccountQuotasFromDisk();
+  return quotaHistory.peekSamples(accountId, historyIdentity).slice(-2);
 }
 
 /**
@@ -1625,4 +1738,19 @@ export function getAccountWeeklyQuotaConflicts(
   const identity = poolQuotaHistoryIdentityOf(record);
   if (!identity || !record) return [];
   return detectWeeklyWindowConflicts(quotaHistory.peekSamples(accountId, identity), record.generation, now);
+}
+
+/**
+ * Cached raw history for a caller's captured credential record, without pruning or clearing.
+ * An absent or mismatched publication identity returns no evidence; the caller still filters
+ * samples by its captured credential generation.
+ */
+export function peekAccountQuotaHistory(
+  accountId: string,
+  record: CodexAccountCredentialRecord | null | undefined,
+): readonly ReadonlyQuotaHistorySample[] {
+  hydrateAccountQuotasFromDisk();
+  const identity = poolQuotaHistoryIdentityOf(record);
+  if (!identity || !record) return [];
+  return quotaHistory.peekSamples(accountId, identity);
 }

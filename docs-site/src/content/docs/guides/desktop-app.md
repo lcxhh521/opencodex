@@ -339,6 +339,8 @@ diagnostics. Recognized reasons are: Windows denied stopping the service (run `o
 elevated terminal), the safe stop budget was too small (retry `ocx stop` from a terminal), a
 service wrapper started outside the service, unreadable service state, or another program holding
 the runtime's port. Any other failure reports “the runtime did not stop” instead of raw details.
+Unfinished Codex history cleanup, for example while Codex is open, does not block the install once
+the runtime has exited and its port is closed.
 If a service wrapper started outside the service, end it first. Then, in a session with a tray icon,
 choose **Stop proxy** in the tray menu and select **Install update** again; a plain retry can meet
 the runtime the app has already brought back. Without a tray icon, there is no tray Stop control:
@@ -395,7 +397,7 @@ startup page stops at **Attaching**, shows both versions and names the command t
 machine. Run it (the Windows commands are written for PowerShell), then choose **Retry**:
 
 - **On Windows, the proxy is older and is a background service running the separately installed
-  `opencodex` package**: `& "<install folder>\ocx.exe" service install` moves the service onto the
+  `opencodex` package**: `& '<install folder>\ocx.exe' service install` moves the service onto the
   app's own runtime (see below), so later app updates update it too.
 - **Elsewhere, or for a native (WinSW) service, the proxy is older and runs from the `opencodex`
   package**: `opencodex update --yes --json --version <app version>`. Unless its JSON result shows both
@@ -406,8 +408,8 @@ machine. Run it (the Windows commands are written for PowerShell), then choose *
   Taking the proxy over from the app is not a lasting fix for either, because the service starts
   it again at the next sign-in.
 - **The proxy is older and is a background service already running the app's bundled `ocx`**:
-  `& "<install folder>\ocx.exe" service restart` (on macOS and Linux, the bundled `ocx` path).
-- **The proxy is older and no service manages it**: `& "<install folder>\ocx.exe" stop`; the app
+  `& '<install folder>\ocx.exe' service restart` (on macOS and Linux, the bundled `ocx` path).
+- **The proxy is older and no service manages it**: `& '<install folder>\ocx.exe' stop`; the app
   then starts its own proxy.
 - **The proxy is older and another running OpenCodex Desktop from this installation started it**:
   choose **Quit** in that app's tray menu, which also stops its proxy. Stopping the proxy alone does
@@ -475,3 +477,5 @@ sudo apt remove opencodex
 For an AppImage, delete the downloaded file.
 
 If saved menu-bar settings cannot be read, partial edits are refused to preserve the file. Restore the file or explicitly reset the companion settings before editing again.
+
+For Windows update permissions, unattended service repair and PATH warnings, see [update troubleshooting](/troubleshooting/update-failed/).

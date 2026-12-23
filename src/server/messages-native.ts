@@ -4,7 +4,7 @@ import { recordSessionInspectorPayload, wrapSessionInspectorResponse } from "../
 import { MessagesSseFrameContext, messagesSseEchoRenamedError, messagesSseFrameHooks } from "../lib/messages-sse-error-presentation";
 import { createMessagesSseErrorFilter } from "./messages-sse-error-filter";
 import type { MessagesFailureVerdictSink } from "../claude/failure-verdict";
-import { upstreamErrorIsLocal } from "./request-log-failure-detail";
+import { recordSyntheticReplayRefusal, upstreamErrorIsLocal } from "./request-log-failure-detail";
 import { boundedMessagesDisplayCount, ownedAnthropicErrorPayload, ownedAnthropicErrorResponse, messagesOverflowPresentation, messagesRelayedOverflowPresentation } from "../lib/messages-error-body";
 import { attachComboFailureEvidence, carryProxyError, isProxyError, markProxyError, markProxyQuotaExhaustion } from "../lib/client-error-body";
 import { captureAccountAutoPauseAttempt, wasAccountAutoPaused } from "../oauth/account-auto-pause";
@@ -43,7 +43,7 @@ import { enforceAnthropicImageLimits } from "../adapters/anthropic-image-guard";
 import { normalizeAnthropicImages } from "../adapters/anthropic-image-normalize";
 import { formatAnthropicErrorBody, resolveAnthropicMessagesUrl } from "../adapters/anthropic";
 import {
-  anthropicMessagesNativeWireBody,
+  anthropicMessagesNativeCountBody,
   buildAnthropicMessagesPassthroughRequest,
   type AnthropicMessagesPassthroughRequest,
 } from "../adapters/anthropic/passthrough";
@@ -234,6 +234,7 @@ type FinishLog = NativeMessagesFinishLog;
 
 interface NativeMessagesExecution extends HandleNativeMessagesOptions {
   finishLog: NativeMessagesFinishLog;
+  reviewForwarded?: WeakSet<RequestLogContext>;
   sendBudget?: RequestExecutionBudget;
   comboDispatchPermit?: SingleUseDispatchPermit;
   turnAdmissionLease?: AdmissionLease;
@@ -245,12 +246,27 @@ interface NativeMessagesExecution extends HandleNativeMessagesOptions {
 export function createNativeMessagesComboSource(input: Omit<HandleNativeMessagesOptions, "route" | "body"> & {
   envelope: ProtocolEnvelope;
 }): ComboProtocolSource {
+  // The final response and protocol trace belong to the parent. Discarded candidates
+  // must not mark it or consume the one-time warning for a lane.
+  const reviewForwarded = requestsAutoModeReview(input.callerAnthropicBeta, input.envelope.readBody())
+    ? new WeakSet<RequestLogContext>() : undefined;
   return {
     inbound: "messages",
     envelope: input.envelope,
     selector: input.selector,
+    onChildCommitted(childLog, native) {
+      if (reviewForwarded && !reviewForwarded.has(childLog)) {
+        reportAutoModeReviewUnavailable(input.logCtx, native ? "native" : "translated");
+      }
+    },
+    onChildFailed(childLog, native) {
+      if (reviewForwarded && !reviewForwarded.has(childLog)) {
+        reportAutoModeReviewUnavailable(input.logCtx, native ? "native" : "translated");
+      }
+    },
     dispatchNativeChild: child => runNativeMessagesAttempt({
       ...input, logIds: undefined, logCtx: child.childLog, route: child.route,
+      reviewForwarded,
       body: nativeAnthropicProjection(child.body, input.translatorBudget),
       selector: { ...input.selector, routeSelector: String(child.body.model ?? "") },
       finishLog: child.finishLog, sendBudget: child.sendBudget,
@@ -734,7 +750,11 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
     }
     if (built.strippedOpaqueState) addProtocolEntryReason(logCtx, "opaque-state-stripped");
     // The review pair goes out only to first-party Anthropic for a recognized client.
-    if (requestsAutoModeReview(options.callerAnthropicBeta, body) && !Object.hasOwn(built.wireBody, "safeguards")) {
+    if (options.reviewForwarded) {
+      // A credential change rebuilds the wire body. Only its last disposition counts.
+      if (Object.hasOwn(built.wireBody, "safeguards")) options.reviewForwarded.add(logCtx);
+      else options.reviewForwarded.delete(logCtx);
+    } else if (requestsAutoModeReview(options.callerAnthropicBeta, body) && !Object.hasOwn(built.wireBody, "safeguards")) {
       reportAutoModeReviewUnavailable(logCtx, "native");
     }
     return built;
@@ -1197,6 +1217,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
       upstream.abort();
       return fail(499, "Client cancelled request", "api_error");
     }
+    recordSyntheticReplayRefusal(logCtx, response);
     return retainUpstreamMessagesRequestId(nativeMessagesErrorResponse(response, bodyText, finishLog, route.providerName, activeProvider), response.headers);
   }
 
@@ -1520,6 +1541,7 @@ export function nativeMessagesCountBody(
   body: Rec,
   rows: Pick<NativeMessagesSelector, "effortRow" | "fastRow">,
   clientIdentity?: AnthropicClientIdentity,
+  callerAnthropicBeta?: string | null,
 ): Rec | undefined {
   if (typeof body.model !== "string") return undefined;
   try {
@@ -1544,7 +1566,7 @@ export function nativeMessagesCountBody(
     };
     if (nativeMessagesDeclineReason(route, body, config, selector) !== undefined) return undefined;
     // The body without a credential: counting never resolves or refreshes an OAuth account.
-    return anthropicMessagesNativeWireBody(route.provider, route.modelId, body, { clientIdentity }).wireBody;
+    return anthropicMessagesNativeCountBody(route.provider, route.modelId, body, { clientIdentity, callerAnthropicBeta });
   } catch {
     return undefined;
   }

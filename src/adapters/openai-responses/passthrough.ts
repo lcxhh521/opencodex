@@ -32,6 +32,7 @@ import { NATIVE_GPT62_ASTRA_MODEL, NATIVE_GPT62_SOL_MODEL, NATIVE_GPT63_ASTRA_MO
 import { buildResponsesTransport } from "./transport";
 import { isOfficialFlexModel } from "../../providers/openai-flex";
 import { isOfficialOpenAiResponsesDestination } from "../../providers/openai-tiers-destination";
+import { openAiMessagesOutputBudget } from "./messages-output-floor";
 export { FORWARD_HEADERS } from "./transport";
 import { normalizeResponsesCodeMode } from "../responses-code-mode";
 import { injectXaiResponsesXSearch, normalizeXaiResponsesWebSearch } from "../xai-web-search";
@@ -65,6 +66,7 @@ import {
 import { observeOutbound } from "../../usage/cache-diagnostic";
 import { configurationUpdateReasoningLog, extractLatestConfigurationUpdateEffort } from "../../server/responses/configuration-update-effort";
 import { normalizePersistentHistory } from "./persistent-history";
+import { withPersistentModeInput } from "./persistent-mode-input";
 
 import { normalizeMuseToolCatalog } from "./muse-tool-catalog";
 import { normalizeMuseToolChoice } from "./muse-tool-choice";
@@ -226,6 +228,9 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
         forward ? stripRoutedIdentity : (text: string) => nameRoutedIdentity(text, parsed.modelId),
       );
       outBody = mapRoutedResponsesReasoningEffort(outBody, provider, parsed.modelId);
+      if (parsed._anthropicInbound === true && isCanonicalOpenAiForwardProvider(provider)) {
+        outBody = withPersistentModeInput(outBody, parsed.modelId, Date.now());
+      }
       // stripPreviousResponseId() intentionally returns its input on a no-op. Detach before the
       // tier write so a force-fast/default decision can never mutate parsed._rawBody.
       outBody = applyTierDecisionToResponsesBody(outBody, parsed.options?.tierDecision);
@@ -254,7 +259,7 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
         // Orphan repair lowers a keyless task delivery to a user message and loses its envelope.
         // Ordinary repaired outputs still need the usual framing pass after repair.
         if (parsed._compactionRequest !== true && !isOpenAiOperatedResponsesDestination(provider) && isPlainObject(outBody)) {
-          outBody = frameCompactionHistory(outBody, { externalTasksOnly: true });
+          outBody = frameCompactionHistory(outBody);
         }
         // A stateful destination can resolve an output-only delta against the call stored behind
         // an unexpanded previous_response_id. All other shapes have no hidden call to preserve.
@@ -296,6 +301,10 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
           hostedToolSubstitutions,
         );
         outBody = normalizeImageGenClientTools(outBody);
+      }
+      if (parsed._anthropicInbound === true && isPlainObject(outBody)) {
+        const outputBudget = openAiMessagesOutputBudget(provider, outBody.max_output_tokens);
+        if (outputBudget !== outBody.max_output_tokens) outBody = { ...outBody, max_output_tokens: outputBudget };
       }
       if (forward || parsed._previousResponseInputExpanded === true) {
         outBody = repairOversizedReplayCallIds(outBody);

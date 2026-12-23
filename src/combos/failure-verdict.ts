@@ -20,13 +20,9 @@ import { isKiroAccountProfileRefusal } from "../adapters/kiro-refusal";
 import { OLLAMA_LATE_ATTRIBUTION_LIMIT_MESSAGE } from "../adapters/ollama-late-attribution";
 import { M365_RESPONSE_LIMIT_MESSAGES } from "../adapters/m365-copilot/response-limits";
 import { isDefiniteContextOverflow } from "../lib/context-overflow-verdict";
-import {
-  BILLING_EXHAUSTION_CODES,
-  hasAccountExhaustionCode,
-  normalizedFailureCode,
-} from "./budget-exhaustion";
-export { normalizedFailureCode };
-import { isOpenRouterWeightExceedsBudget } from "./budget-exhaustion";
+
+import { ACCOUNT_EXHAUSTION_CODES, BILLING_EXHAUSTION_CODES, hasAccountExhaustionCode, isOpenRouterWeightExceedsBudget, isStructuredExhaustionIdentity, normalizedFailureCode } from "./budget-exhaustion";
+export { normalizedFailureCode } from "./budget-exhaustion";
 
 const QUOTA_LIMIT_CODES = new Set([
   "1308",
@@ -400,6 +396,9 @@ function isExactInvalidReasoningEffortRefusal(status: number, message: string, c
  * what to black out, so `isProviderScopedQuotaCap` and the scope/decision paths stay untouched
  * and a Codex 502 still resolves `target` scope and `hop` through `status >= 500`.
  */
+// Token-plan windows (Alibaba's DeepSeek/Qwen plans) report "Your token-plan 1-week quota has been
+// exhausted" (#5494). The match is anchored to that phrasing: a looser "quota ... exhausted" would
+// also catch per-minute limits, and this arm outranks the transient rate-limit duration.
 const ACCOUNT_EXHAUSTION_TEXT = /usage limit (?:has been )?reached|token-plan\s+\S+\s+quota has been exhausted|(?:account|weekly|monthly|daily)\s*(?:usage\s+)?quota (?:(?:has been |is )?exhausted|exceeded)/i;
 
 /**
@@ -419,7 +418,10 @@ export function isAccountWindowExhausted(
   code?: string | null,
   status?: number,
 ): boolean {
-  if (hasAccountExhaustionCode(code)) return true;
+  const normalized = normalizedFailureCode(code);
+  if (ACCOUNT_EXHAUSTION_CODES.has(normalized) || normalized === "insufficient_quota") {
+    return true;
+  }
   // On HTTP 400 (Bad Request / parameter validation), prose alone is not authoritative evidence
   // of account quota exhaustion because validation errors may echo user prompts or parameter values
   // quoting "quota exhausted". An authoritative account exhaustion verdict on 400 requires a

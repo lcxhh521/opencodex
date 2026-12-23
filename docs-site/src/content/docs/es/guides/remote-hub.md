@@ -47,6 +47,8 @@ ocx connect status
 ocx sync
 ```
 
+Al detener el Hub, se conserva el catálogo del servidor para los clientes que se sincronicen tras el reinicio. Si Codex local sigue usando ese archivo mediante `model_catalog_json`, al detener el Hub se restauran las entradas nativas. Antes y después de actualizar, compara los identificadores de modelos enrutados en las respuestas autenticadas de `GET /v1/catalog`. Una respuesta correcta de `/v1/models` por sí sola no verifica el catálogo que descargan los clientes.
+
 Los diagnósticos de preparación legibles por humanos muestran caracteres de control en valores de catálogo como escapes hexadecimales visibles, tanto cuando se conecta por primera vez como cuando `ocx sync` rechaza un catálogo de concentrador actualizado. El estado estructurado JSON conserva el valor de diagnóstico original.
 
 No tienes que armar esa línea a mano. `ocx hub invite`, se ejecuta en el concentrador, acuña el código e imprime el comando exacto, incluidos ambos orígenes, para la máquina que se está uniendo. Véase [Invitar a otra máquina](#inviting-another-machine).
@@ -81,6 +83,12 @@ La rotación mantiene las claves de datos antiguas y nuevas válidas durante un 
 ### Lo que muestra un cliente conectado
 
 `ocx connect` y `ocx connect status` comprueban la disponibilidad del catálogo contra el primer entorno de ejecución local válido de Codex en orden de selección. Los candidatos preferidos fallidos pueden retroceder, pero las alternativas de menor prioridad no se prueban después de que se selecciona un entorno de ejecución válido. Esta comprobación deja la selección de entorno de ejecución guardada sin cambios. General `ocx status` todavía descubre alternativas para el diagnóstico en entorno de ejecución.
+
+Un Codex anterior a 0.138.0 no puede leer un catálogo con un nivel de razonamiento que no conoce. Si ningún otro Codex instalado puede leer el catálogo del concentrador, `ocx connect` y `ocx sync` quitan de la copia de esta máquina solo los niveles que no puede usar. Lo mismo ocurre con el nivel `persistent` antes de Codex 0.177.0. Un modelo sin ningún nivel utilizable se omite. Actualiza Codex y ejecuta `ocx sync` para recuperar la lista completa. Si OpenCodex no puede averiguar qué Codex está instalado, quita solo los niveles que OpenCodex aún no conoce, porque un Codex anterior no cargaría el catálogo. `ocx doctor` muestra qué Codex se ha encontrado.
+
+Un modelo cuya lista de niveles falta o está dañada también se omite, porque ningún Codex puede leerla. Corrige o elimina ese modelo en el concentrador y ejecuta después `ocx sync`. OpenCodex avisa una vez de lo que ha cambiado.
+
+Si no quedara ningún modelo, se rechaza el catálogo del concentrador, se conserva el anterior y el error indica qué hacer. Si ocurre en el primer `ocx connect`, la máquina aún no está conectada, así que ejecuta `ocx connect` de nuevo tras la corrección.
 
 Un cliente no almacena credenciales de proveedor y ningún catálogo propio, por lo que su tienda de configuración y credenciales locales están vacías por diseño, y leerlas como la verdad produce una respuesta segura y errónea sobre lo que el concentrador puede servir. En un cliente conectado `ocx status` por lo tanto conduce con `State from hub <origin>` y fuentes las líneas de OAuth - inicios de sesión, proveedores y modelos delegables desde el concentrador sobre el plano de datos, etiquetando las líneas que realmente describen esta máquina `(local)`: el proxy, el servicio, el binario Codex y la shim, y los puertos locales. `ocx status --json` lleva la misma respuesta que `runtimeRole` más un bloque `remoteHub` cuyo `stateSource` es `hub`, `cache` o `unavailable`, nunca el propio estado del cliente. Un concentrador más antiguo que no sirve `/v1/hub-state` informa `unavailable` con una instrucción para actualizar el concentrador en lugar de volver silenciosamente al estado de inicio de sesión local, y `ocx config show` en un cliente imprime una nota `_remoteHub` que indica las credenciales y la disponibilidad del modelo en vivo en el concentrador. Esta lectura del concentrador utiliza solo la clave de datos del cliente. Los secretos de los proveedores permanecen en el concentrador.
 

@@ -399,11 +399,11 @@ export function deleteAllScopedHealth(accountId: string): void {
 }
 
 export function isHealthAccountAdmissible(accountId: string, writerGeneration: number): boolean {
-  return generationWriterMayCommit(lastReconciledGeneration, writerGeneration, liveHealthAccountIds.has(accountId));
+  return generationWriterMayCommit(writerGeneration, lastReconciledGeneration, () => liveHealthAccountIds.has(accountId));
 }
 
 export function isHealthGenerationReconciled(generation: number): boolean {
-  return generationAlreadyReconciled(lastReconciledGeneration, generation);
+  return generationAlreadyReconciled(generation, lastReconciledGeneration);
 }
 
 export function pruneHealthAccountsForContext(codexAccountIds: ReadonlySet<string>): number {

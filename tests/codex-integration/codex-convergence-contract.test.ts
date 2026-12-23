@@ -627,30 +627,17 @@ test("a failure cause never carries message text, paths or identifiers (#1784)",
 });
 
 test("the route inventory retains every convergence path after separating subagent routes", () => {
-  // Route splits moved these calls out of the original five files. The totals stay
-  // 8 provider writes, 17 model writes, 3 combo writes, and one each for the v2
-  // feature write and subagent models.
-  const entries: Array<[string, number, boolean]> = [
-    ["provider-routes.ts", 2, false],
-    ["provider-context-cap-routes.ts", 3, false],
-    ["provider-create-route.ts", 1, false],
-    ["provider-patch-route.ts", 1, false],
-    ["provider-replace-route.ts", 1, false],
-    ["model-routes.ts", 1, true],
-    ["model-visibility-routes.ts", 1, true],
-    ["model-selection-routes.ts", 3, true],
-    ["custom-model-routes.ts", 3, false],
-    ["model-alias-routes.ts", 4, false],
-    ["model-discovery-routes.ts", 3, false],
-    ["model-display-name-routes.ts", 1, false],
-    ["model-settings-route.ts", 1, false],
-    ["combo-routes.ts", 1, false],
-    ["combo-put-route.ts", 2, false],
-    ["v2-feature-put-route.ts", 1, false],
-    ["subagent-model-routes.ts", 1, false],
-  ];
-  const counts = Object.fromEntries(entries.map(([file, expected, helperFile]) => {
-    const source = readFileSync(repoPath("src", "server", "management", file), "utf8");
+  const counts = Object.fromEntries([
+    ["provider-routes.ts", 8],
+    ["model-routes.ts", 17],
+    // The durable revision conflict converges the catalog for adopted combos.
+    ["combo-routes.ts", 3],
+    // The /api/v2 convergence moved with the Codex feature routes (#9656).
+    ["agent-settings-routes.ts", 0],
+    ["agent-feature-routes.ts", 1],
+    ["subagent-model-routes.ts", 1],
+  ].map(([file, expected]) => {
+    const source = readFileSync(repoPath("src", "server", "management", file as string), "utf8");
     const direct = source.match(/await convergeCodexCatalog\(\)/g)?.length ?? 0;
     const shared = source.match(/await convergeVisibleCatalogs\(\)/g)?.length ?? 0;
     if (helperFile) {
@@ -662,7 +649,14 @@ test("the route inventory retains every convergence path after separating subage
     expect(source).not.toContain("refreshCodexCatalogBestEffort");
     return [file, count];
   }));
-  expect(counts).toEqual(Object.fromEntries(entries.map(([file, expected]) => [file, expected])));
+  expect(counts).toEqual({
+    "provider-routes.ts": 8,
+    "model-routes.ts": 17,
+    "combo-routes.ts": 3,
+    "agent-settings-routes.ts": 0,
+    "agent-feature-routes.ts": 1,
+    "subagent-model-routes.ts": 1,
+  });
 });
 
 test("model-discovery settings, acknowledgements and successful ACP refreshes converge the Codex catalog", () => {

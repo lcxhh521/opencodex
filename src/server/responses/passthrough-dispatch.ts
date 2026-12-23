@@ -118,8 +118,9 @@ import {
   rotateCodexPoolOnRefusals,
   PoolPreOutputRefusals,
   subscriptionPreOutputRefusalHold,
-  codexPoolAccountEgressRoute,
+  codexPoolAccountRoute,
 } from "./core-codex-account";
+import { CodexWsCooldownTurn } from "./codex-ws-cooldown";
 import { codexAuthContextLogLabel } from "../../codex/account-label";
 import { codexWsSocketDeathStage, isCodexWsUpstreamResponse } from "./codex-ws-wire";
 import { codexWsReceiptMode, capturePhysicalSendRecovery } from "./codex-ws-send-accounting";
@@ -179,6 +180,8 @@ import {
 } from "./core-opaque-recovery";
 import type { RequestLogContext } from "../request-log";
 import { preflightComboStreamResponse } from "./combo-stream-preflight";
+import { captureCurrentPhysicalSendUsage } from "../../lib/request-execution-budget";
+import { failedTerminalUsage } from "../request-log-payload";
 import type { RequestFailureStage } from "../../lib/request-failure-model";
 import {
   ambiguousResendAllowanceFor, ambiguousResendAuthorizer, UnsafePhysicalReplacement,
@@ -279,8 +282,9 @@ export async function preparePassthroughExchange(
 ) {
   const { config, logCtx, options, req } = requestContext;
   // Read at each physical send: failover may move this request to another pool account.
-  const accountRoute = () => codexPoolAccountEgressRoute(config, admissionState.authCtx);
+  const accountRoute = () => codexPoolAccountRoute(config, admissionState.authCtx);
   const codexWsCaller = codexWsAdmittedCaller(options.replayPrincipal, () => resolveContextPrincipal(req, config, options.admission));
+  const codexWsCooldown = new CodexWsCooldownTurn(codexWsCaller);
   const {
     route,
     toolBridgeMaps,
@@ -576,6 +580,7 @@ export async function preparePassthroughExchange(
     const inspectedTerminalStatus = createTerminalStatusTracker();
     const passiveQuotaObserved = hasPassiveAccountQuota(route.providerName)
       && route.provider.authMode === "oauth";
+    let recordComboSpend: ReturnType<typeof captureCurrentPhysicalSendUsage>;
     const noteInspectedPayload = (payload: unknown) => {
       // First terminal stays authoritative even in metadata-only inspection, which
       // intentionally continues parsing after a failed/incomplete terminal.
@@ -583,6 +588,9 @@ export async function preparePassthroughExchange(
       const isFirstTerminal = inspectedTerminal === null && terminal !== null;
       if (isFirstTerminal) {
         inspectedTerminal = terminal;
+        // A failed target's raw usage belongs to this send. The next target reports only its own.
+        const failedUsage = recordComboSpend && terminal === "failed" ? failedTerminalUsage(payload) : undefined;
+        if (failedUsage) recordComboSpend?.(failedUsage);
         // The client boundary accepts a terminal by event type, even without a
         // response object. Such a terminal must permanently decline recall.
         if (terminal === "completed" && payload && typeof payload === "object"
@@ -793,13 +801,14 @@ export async function preparePassthroughExchange(
       parsed,
       currentRequest: () => request,
     });
-    // Native Codex sends Blue on a concrete model without going through alias selection.
-    // Arm response observation only after admission, using the serialized request for this send.
-    const recordDaybreakSend = (sent: AdapterRequest) =>
+    // Native Codex skips alias selection for Blue, so inspect the serialized request after admission.
+    const observePhysicalSend = (sent: AdapterRequest) => {
+      if (options.comboAttempt) recordComboSpend = captureCurrentPhysicalSendUsage();
       beginDaybreakObservation(logCtx, sent.outboundDaybreakBlue === true && isCanonicalOpenAiForwardProvider(route.provider));
+    };
     const recordPhysicalSend = (next?: () => void) => replayGuard.sendHandler(() => {
       next?.();
-      recordDaybreakSend(request);
+      observePhysicalSend(request);
     });
     const onWireSend = createPacingDispatchObserver(config, route, admissionState, parsed, () => request);
     const dispatchGuard = () => isCanonicalOpenAiForwardProvider(route.provider)
@@ -1060,7 +1069,7 @@ export async function preparePassthroughExchange(
             headers: request.headers,
             body: request.body,
           }, recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
-            providerFetch(route.provider, options.codexWsRuntimeIdentity, { account: accountRoute,
+            providerFetch(route.provider, options.codexWsRuntimeIdentity, { account: accountRoute, codexWsCooldown,
               httpOnly: canonicalBufferedJson, codexWsCaller, captureCodexWsRecovery: capturePhysicalSendRecovery, onRecoveryPhysicalDispatch: recordPhysicalSend(),
               nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
                 && responseEffects.plaintextV2AgentMessageToolNames.size === 0
@@ -1142,7 +1151,7 @@ export async function preparePassthroughExchange(
         recovery => fetchWithHeaderTimeout(request.url, applyUpstreamRecoveryInit({
           method: request.method, headers: request.headers, body: request.body,
         }, recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
-          providerFetch(route.provider, options.codexWsRuntimeIdentity, { account: accountRoute,
+          providerFetch(route.provider, options.codexWsRuntimeIdentity, { account: accountRoute, codexWsCooldown,
             httpOnly: canonicalBufferedJson, codexWsCaller, captureCodexWsRecovery: capturePhysicalSendRecovery, onRecoveryPhysicalDispatch: recordPhysicalSend(() => commit(request, adapter)),
             nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
               && responseEffects.plaintextV2AgentMessageToolNames.size === 0 ? options.nativeControl : undefined,
@@ -1237,7 +1246,7 @@ export async function preparePassthroughExchange(
               headers: request.headers,
               body: request.body,
             }, innerRecovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
-              providerFetch(route.provider, options.codexWsRuntimeIdentity, { account: accountRoute,
+              providerFetch(route.provider, options.codexWsRuntimeIdentity, { account: accountRoute, codexWsCooldown,
                 httpOnly: canonicalBufferedJson, codexWsCaller, captureCodexWsRecovery: capturePhysicalSendRecovery, onRecoveryPhysicalDispatch: recordPhysicalSend(),
                 nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
                   && responseEffects.plaintextV2AgentMessageToolNames.size === 0
@@ -1622,7 +1631,7 @@ export async function preparePassthroughExchange(
               headers: request.headers,
               body: request.body,
             }, recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
-              providerFetch(route.provider, options.codexWsRuntimeIdentity, { account: accountRoute,
+              providerFetch(route.provider, options.codexWsRuntimeIdentity, { account: accountRoute, codexWsCooldown,
                 httpOnly: canonicalBufferedJson, codexWsCaller, captureCodexWsRecovery: capturePhysicalSendRecovery, onRecoveryPhysicalDispatch: recordPhysicalSend(),
                 nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
                   && responseEffects.plaintextV2AgentMessageToolNames.size === 0
@@ -1674,7 +1683,7 @@ export async function preparePassthroughExchange(
       route,
       parsed,
       logCtx,
-      options: { ...options, workflowRootId },
+      options: { ...options, workflowRootId, codexWsCooldown },
       codex401ReplayKind,
       configuredSendsRemaining: () => transientSendPolicy() ? transientSendAttempts()
         : compactHandoffSendCeiling === undefined ? undefined : Math.max(0, compactHandoffSendCeiling - sendBudgetState.sendsUsed),
@@ -1687,7 +1696,7 @@ export async function preparePassthroughExchange(
       onPhysicalSend: (retryRequest, body) => {
         sendBudgetState.noteTargetSends(1);
         replayGuard.record(retryRequest, body);
-        recordDaybreakSend(retryRequest);
+        observePhysicalSend(retryRequest);
       },
       onResponse: (response, retryAuthCtx, retryRequest) => {
         adoptCodexWsStage(response, logCtx);
@@ -1859,12 +1868,13 @@ export async function preparePassthroughExchange(
       console.warn(`[upstream-retry] codex websocket died before any Responses event (${safeHostLabel(request.url)}); `
         + "using one replacement over HTTP");
       let replacement: Response | undefined;
-      let unsafeReplacement = false;
+      let unsafeReplacement = false, replacementReset = false;
       while (!replacement) {
         try {
           replacement = await sendAmbiguousReplacement().then(adoptObservedResponse);
         } catch (err) {
           if (upstream.signal.aborted) return transportFailureResponse(err);
+          replacementReset = isConnectionResetError(err);
           if (reserveRetrySpend() && err instanceof SendBudgetExhaustedError) break passthroughRecovery;
           if (err instanceof UnsafePhysicalReplacement) { unsafeReplacement = true; break; }
           // A replacement that reset before its head is the pre-header row again: a configured
@@ -1882,7 +1892,8 @@ export async function preparePassthroughExchange(
       // the refusal rather than as a transport error the client would retry.
       if (unsafeReplacement) break passthroughRecovery;
       try { void upstreamResponse.body?.cancel().catch(() => {}); } catch { /* already consumed/closed */ }
-      upstreamResponse = replacement ? await settleOperatorReplacement(replacement, upstream.signal) : replayRefusalResponse();
+      upstreamResponse = replacement ? await settleOperatorReplacement(replacement, upstream.signal)
+        : replayRefusalResponse(replacementReset ? { code: "connection_reset" } : undefined); // Logs keep the observed reset.
       continue passthroughRecovery;
     }
 

@@ -184,12 +184,12 @@ describe("checked Windows stop, part A", () => {
   });
 
   test.each([
-    { preUpdate: true, deadlineMs: 60_000, reads: [7_500], outcome: "stopped" },
-    { preUpdate: true, deadlineMs: 75_000, reads: [10_000], outcome: "stopped" },
+    { preUpdate: true, deadlineMs: 60_000, reads: [7_500], ends: [3_000], outcome: "stopped" },
+    { preUpdate: true, deadlineMs: 75_000, reads: [10_000], ends: [10_000], outcome: "stopped" },
     { preUpdate: true, deadlineMs: 57_500, reads: [5_000], outcome: "unknown" },
     { preUpdate: true, deadlineMs: 57_499, reads: [], outcome: "unverified-budget" },
     { preUpdate: false, deadlineMs: 60_000, reads: [5_000], outcome: "unknown" },
-  ])("first Scheduler snapshot: preUpdate=$preUpdate deadline=$deadlineMs", async ({ preUpdate, deadlineMs, reads, outcome }) => {
+  ])("first Scheduler snapshot: preUpdate=$preUpdate deadline=$deadlineMs", async ({ preUpdate, deadlineMs, reads, ends = [], outcome }) => {
     const h = harness({}, []);
     const readCaps: number[] = [];
     const endCaps: number[] = [];
@@ -202,7 +202,32 @@ describe("checked Windows stop, part A", () => {
     });
     expect(result).toMatchObject({ outcome, changed: false });
     expect(readCaps).toEqual(reads);
-    expect(endCaps).toEqual(outcome === "stopped" ? [2_000] : []);
+    expect(endCaps).toEqual(ends);
+  });
+
+  test("scheduler restart gives a slow snapshot spare deadline without spending later reserves", async () => {
+    const h = harness({}, []);
+    const caps: number[] = [];
+    h.deps.enumerate = cap => { caps.push(cap); h.clock.advance(6_500); return []; };
+    const result = await stopWindowsServiceChecked(h.deps, {
+      admission: { deadlineAt: h.clock.now + 60_000, budget: { orphanDiscovery: false, partB: false }, schedulerRestart: true },
+    });
+    expect(result.outcome).toBe("stopped");
+    expect(caps).toEqual([10_000]);
+  });
+
+  test("scheduler restart leaves later reserves intact when the snapshot runs out of time", async () => {
+    const h = harness({}, []);
+    const budget = { orphanDiscovery: false, partB: false };
+    const minimum = windowsStopWorstCase({ ...budget, managers: { scheduler: true, winsw: false, stray: false }, enumerationReused: false }).totalMs;
+    const caps: number[] = [];
+    h.deps.enumerate = cap => { caps.push(cap); h.clock.advance(5_001); return []; };
+    const result = await stopWindowsServiceChecked(h.deps, {
+      admission: { deadlineAt: h.clock.now + minimum, budget, schedulerRestart: true },
+    });
+    expect(result.outcome).toBe("unknown");
+    expect(caps).toEqual([5_000]);
+    expect(mutations(h.calls)).toEqual([]);
   });
 
   // #9270: inside an update, one completed read without a usable list is read again while a whole
@@ -340,11 +365,66 @@ describe("checked Windows stop, part A", () => {
     expect(result).toMatchObject({ outcome: "stopped" });
     expect(result.budget).toEqual({ requiredMs: required.totalMs, remainingMs: 74_000 });
     expect(readCaps).toEqual([WINDOWS_STOP_CAPS.coldEvidenceCeiling]);
-    expect(endCaps).toEqual([2_000]);
+    expect(endCaps).toEqual([10_000]);
     expect(result.terminated).toEqual([30, 20]);
     const remainingBeforeDeadline = deadlineAt - h.clock.now;
     expect(remainingBeforeDeadline).toBeGreaterThanOrEqual(laterReservesMs);
     expect(remainingBeforeDeadline - laterReservesMs).toBe(13_300);
+  });
+
+  // #10165: on a busy PC, starting PowerShell alone took up to 5 s of the 2 s cap.
+  test.each([
+    { name: "an update waits for a slow PowerShell", preUpdate: true, reused: false, deadlineMs: 75_000, cap: 10_000, outcome: "stopped" },
+    { name: "a stop without an update keeps the usual cap", preUpdate: false, reused: false, deadlineMs: 75_000, cap: 2_000, outcome: "unknown" },
+    { name: "a reused process list keeps the usual cap", preUpdate: true, reused: true, deadlineMs: 75_000, cap: 2_000, outcome: "unknown" },
+    { name: "without spare time the usual cap stays", preUpdate: true, reused: false, deadlineMs: 53_500, cap: 2_000, outcome: "unknown" },
+  ])("ending the task: $name", async ({ preUpdate, reused, deadlineMs, cap, outcome }) => {
+    const h = harness();
+    const caps: number[] = [];
+    h.deps.enumerate = () => { h.clock.advance(5_000); return supervisedTree(); };
+    h.deps.endTask = timeoutMs => { caps.push(timeoutMs); h.clock.advance(7_250); return "ended"; };
+    const result = await stopWindowsServiceChecked(h.deps, {
+      admission: { deadlineAt: h.clock.now + deadlineMs, budget: { orphanDiscovery: false }, preUpdate },
+      ...(reused ? { bindSnapshot: supervisedTree() } : {}),
+    });
+    expect(caps).toEqual([cap]);
+    expect(result.outcome).toBe(outcome);
+    if (outcome === "unknown") expect(result.detail).toContain("the task end command timed out (2000 ms budget)");
+  });
+
+  test("ending the task keeps its usual cap when binding used more than its share", async () => {
+    const h = harness();
+    const caps: number[] = [];
+    // The watches on the bound wrappers have no cap of their own.
+    const openWatch = h.deps.openWatch;
+    h.deps.openWatch = (pid, startTime) => { h.clock.advance(20_000); return openWatch(pid, startTime); };
+    h.deps.endTask = timeoutMs => { caps.push(timeoutMs); return "ended"; };
+    await stopWindowsServiceChecked(h.deps, {
+      admission: { deadlineAt: h.clock.now + 75_000, budget: { orphanDiscovery: false }, preUpdate: true },
+    });
+    expect(caps).toEqual([2_000]);
+  });
+
+  test("a task end that hangs in an update refuses inside the same total deadline and terminates nothing", async () => {
+    const budget = { orphanDiscovery: false, inheritedReceipts: 1 };
+    const required = windowsStopWorstCase({ managers: { scheduler: true, winsw: false, stray: false }, enumerationReused: false, ...budget });
+    const later = required.totalMs - WINDOWS_STOP_CAPS.enumeration - WINDOWS_STOP_CAPS.taskEnd;
+    for (const spareMs of [0, 1_000, 6_000, 60_000]) {
+      const h = harness();
+      const caps: number[] = [];
+      h.deps.enumerate = timeoutMs => { h.clock.advance(timeoutMs - 1); return supervisedTree(); };
+      h.deps.endTask = timeoutMs => { caps.push(timeoutMs); h.clock.advance(timeoutMs); return "timed-out"; };
+      const deadlineAt = h.clock.now + required.totalMs + spareMs;
+      const result = await stopWindowsServiceChecked(h.deps, { admission: { deadlineAt, budget, preUpdate: true } });
+      expect(result).toMatchObject({ outcome: "unknown", reason: "evidence-unreadable" });
+      expect(result.detail).toContain("the task end command timed out");
+      expect(caps).toHaveLength(1);
+      expect(caps[0]).toBeGreaterThanOrEqual(2_000);
+      expect(caps[0]).toBeLessThanOrEqual(10_000);
+      expect(mutations(h.calls)).toEqual([]);
+      // Whatever both reads took, every later step still has its reserved time.
+      expect(deadlineAt - h.clock.now).toBeGreaterThanOrEqual(later);
+    }
   });
 
   test.each([
@@ -712,6 +792,106 @@ describe("checked Windows stop, part A", () => {
     const h = harness({ childPid: null, probeScheduler: () => ({ status: "absent" }) }, [scheduleHost, launcher(20, SCHEDULE_PID, null)]);
     const result = await stopWindowsServiceChecked(h.deps);
     expect(result).toMatchObject({ outcome: "unknown", reason: "evidence-unreadable", changed: false });
+    expect(mutations(h.calls)).toEqual([]);
+  });
+
+  test("restart rechecks can use slack after task proof and before each wrapper", async () => {
+    const h = harness();
+    let checks = 0;
+    let proofCap = 0;
+    const terminateCaps: number[] = [];
+    h.deps.endTask = async (ms, recheck) => {
+      proofCap = ms;
+      await recheck!();
+      return "ended";
+    };
+    const terminate = h.deps.terminate;
+    h.deps.terminate = (pid, start, ms) => {
+      terminateCaps.push(ms);
+      h.clock.advance(250);
+      return terminate(pid, start, ms);
+    };
+    const result = await guardedStopWindowsServiceChecked(() => {
+      checks++;
+      h.clock.advance(3_200);
+    }, h.deps, {
+      admission: { deadlineAt: h.clock.now + 60_000, budget: { orphanDiscovery: false, partB: false }, schedulerRestart: true },
+    });
+    expect(result.outcome).toBe("stopped");
+    expect(checks).toBe(5);
+    expect(proofCap).toBe(10_000);
+    expect(terminateCaps).toEqual([3_000, 2_750]);
+    expect(result.terminated).toEqual([30, 20]);
+  });
+
+  test("restart rechecks share only the unused allowance across wrappers", async () => {
+    const h = harness();
+    const budget = { orphanDiscovery: false, partB: false };
+    const minimum = windowsStopWorstCase({
+      ...budget, managers: { scheduler: true, winsw: false, stray: false }, enumerationReused: false,
+    }).totalMs;
+    let checks = 0;
+    const caps: number[] = [];
+    h.deps.endTask = ms => { caps.push(ms); h.clock.advance(2_000); return "ended"; };
+    const terminate = h.deps.terminate;
+    h.deps.terminate = (pid, start, ms) => {
+      caps.push(ms);
+      return terminate(pid, start, ms);
+    };
+    const result = await guardedStopWindowsServiceChecked(() => {
+      if (++checks >= 3) h.clock.advance(3_200);
+    }, h.deps, { admission: { deadlineAt: h.clock.now + minimum, budget, schedulerRestart: true } });
+    expect(result.outcome).toBe("stopped");
+    expect(caps).toEqual([7_000, 3_000, 1_600]);
+  });
+
+  test("restart rechecks charge intervening WinSW work before extending the wrapper window", async () => {
+    const h = harness({ probeWinsw: () => "started", winswStopTimeoutMs: 0 });
+    const budget = { orphanDiscovery: false, partB: false, winswStopTimeoutMs: 0 };
+    const minimum = windowsStopWorstCase({
+      ...budget, managers: { scheduler: true, winsw: true, stray: false }, enumerationReused: false,
+    }).totalMs;
+    const caps: number[] = [];
+    h.deps.endTask = () => { h.clock.advance(2_000); return "ended"; };
+    h.deps.winswStop = () => { h.clock.advance(2_000); return "sent"; };
+    const terminate = h.deps.terminate;
+    h.deps.terminate = (pid, start, ms) => {
+      caps.push(ms);
+      return terminate(pid, start, ms);
+    };
+    let checks = 0;
+    const result = await guardedStopWindowsServiceChecked(() => {
+      // The WinSW check consumes the unused bind and poll budgets (5 s + 2 s).
+      if (++checks === 3) h.clock.advance(7_000);
+      else if (checks === 4) h.clock.advance(1_000);
+    }, h.deps, { admission: { deadlineAt: h.clock.now + minimum, budget, schedulerRestart: true } });
+    expect(result.outcome).toBe("stopped");
+    expect(caps).toEqual([2_000, 2_000]);
+  });
+
+  test("restart rechecks cannot spend the time reserved for the remaining stop", async () => {
+    const h = harness();
+    const budget = { orphanDiscovery: false, partB: false };
+    const minimum = windowsStopWorstCase({
+      ...budget, managers: { scheduler: true, winsw: false, stray: false }, enumerationReused: false,
+    }).totalMs;
+    let checks = 0;
+    const result = await guardedStopWindowsServiceChecked(() => {
+      if (++checks === 2) h.clock.advance(5_001);
+    }, h.deps, { admission: { deadlineAt: h.clock.now + minimum, budget, schedulerRestart: true } });
+    expect(result).toMatchObject({ outcome: "unverified-budget", changed: false });
+    expect(mutations(h.calls)).toEqual([]);
+  });
+
+  test("a restart exhausting the wrapper deadline does not claim an unattempted termination", async () => {
+    const h = harness({ endTask: () => "not-running" });
+    let checks = 0;
+    const result = await guardedStopWindowsServiceChecked(() => {
+      if (++checks === 3) h.clock.advance(60_000);
+    }, h.deps, {
+      admission: { deadlineAt: h.clock.now + 60_000, budget: { orphanDiscovery: false, partB: false }, schedulerRestart: true },
+    });
+    expect(result).toMatchObject({ outcome: "unknown", changed: false, terminated: [] });
     expect(mutations(h.calls)).toEqual([]);
   });
 

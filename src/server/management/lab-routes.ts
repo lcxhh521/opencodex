@@ -14,6 +14,7 @@
  */
 
 import {
+  ARTIFACT_CLASSES,
   EVIDENCE_LAYERS,
   EXECUTION_MODES,
   EVENT_KINDS,
@@ -31,17 +32,29 @@ import {
   LabProjectionUnavailableError,
   LAB_QUERY_MAX_PAGE_SIZE,
   PASSIVE_PRODUCTION_MAX_LIMIT,
+  queryLabArtifactByDigest,
+  queryLabArtifacts,
   queryLabCatalogEntries,
+  queryLabEventById,
+  queryLabEvents,
+  queryLabObservations,
   queryLabStatus,
   queryLabSubjectById,
   queryLabSubjects,
   queryLabVerdicts,
   queryPassiveProductionSignals,
 } from "../../lab/query";
+import {
+  exportLocalPublicEvidence,
+  importCommunityEvidenceValue,
+  listCommunityEvidenceContext,
+  parseStrictPublicJson,
+  previewLocalPublicEvidence,
+  summarizePublicEvidenceVerification,
+  PublicEvidenceValidationError,
+} from "../../lab/public";
 import { jsonResponse } from "../auth-cors";
 import type { ManagementContext } from "./context";
-import { handleLabPublicRoutes } from "./lab-public-routes";
-import { handleLabEvidenceRoutes } from "./lab-evidence-routes";
 
 function parseQueryInt(raw: string | null): number | undefined | "invalid" {
   if (raw === null) return undefined;
@@ -51,7 +64,7 @@ function parseQueryInt(raw: string | null): number | undefined | "invalid" {
   return Number.isInteger(value) ? value : "invalid";
 }
 
-export function errorResponse(
+function errorResponse(
   code: string,
   message: string,
   status: number,
@@ -60,7 +73,7 @@ export function errorResponse(
   return jsonResponse({ error: { code, message } }, status, ctx.req, ctx.config);
 }
 
-export function projectionErrorResponse(err: unknown, ctx: ManagementContext): Response | null {
+function projectionErrorResponse(err: unknown, ctx: ManagementContext): Response | null {
   if (err instanceof LabProjectionUnavailableError) {
     return errorResponse("lab_projection_unavailable", "lab projection is not available", 503, ctx);
   }
@@ -73,7 +86,7 @@ export function projectionErrorResponse(err: unknown, ctx: ManagementContext): R
   return null;
 }
 
-export function parseLimit(
+function parseLimit(
   raw: string | null,
   ctx: ManagementContext,
   max = LAB_QUERY_MAX_PAGE_SIZE,
@@ -98,7 +111,7 @@ export function parseLimit(
   return parsed;
 }
 
-export function parseRange(
+function parseRange(
   fromRaw: string | null,
   toRaw: string | null,
   ctx: ManagementContext,
@@ -117,7 +130,7 @@ export function parseRange(
   return { from: fromParsed, to: toParsed };
 }
 
-export function parseLayer(raw: string | null, ctx: ManagementContext): EvidenceLayer | undefined | Response {
+function parseLayer(raw: string | null, ctx: ManagementContext): EvidenceLayer | undefined | Response {
   if (!raw) return undefined;
   const trimmed = raw.trim();
   if (!EVIDENCE_LAYERS.includes(trimmed as EvidenceLayer)) {
@@ -135,7 +148,7 @@ function parseVerdict(raw: string | null, ctx: ManagementContext): Compatibility
   return trimmed as CompatibilityVerdict;
 }
 
-export function parseEventKind(raw: string | null, ctx: ManagementContext): LabEventKind | undefined | Response {
+function parseEventKind(raw: string | null, ctx: ManagementContext): LabEventKind | undefined | Response {
   if (!raw) return undefined;
   const trimmed = raw.trim();
   if (!EVENT_KINDS.includes(trimmed as LabEventKind)) {
@@ -144,7 +157,7 @@ export function parseEventKind(raw: string | null, ctx: ManagementContext): LabE
   return trimmed as LabEventKind;
 }
 
-export function parseOutcome(raw: string | null, ctx: ManagementContext): ObservationOutcome | undefined | Response {
+function parseOutcome(raw: string | null, ctx: ManagementContext): ObservationOutcome | undefined | Response {
   if (!raw) return undefined;
   const trimmed = raw.trim();
   if (!OUTCOMES.includes(trimmed as ObservationOutcome)) {
@@ -153,7 +166,7 @@ export function parseOutcome(raw: string | null, ctx: ManagementContext): Observ
   return trimmed as ObservationOutcome;
 }
 
-export function parseExecutionMode(raw: string | null, ctx: ManagementContext): ExecutionMode | undefined | Response {
+function parseExecutionMode(raw: string | null, ctx: ManagementContext): ExecutionMode | undefined | Response {
   if (!raw) return undefined;
   const trimmed = raw.trim();
   if (!EXECUTION_MODES.includes(trimmed as ExecutionMode)) {
@@ -162,7 +175,7 @@ export function parseExecutionMode(raw: string | null, ctx: ManagementContext): 
   return trimmed as ExecutionMode;
 }
 
-export function rejectUnsafeId(id: string, ctx: ManagementContext): Response | null {
+function rejectUnsafeId(id: string, ctx: ManagementContext): Response | null {
   if (id.includes("/") || id.includes("\\") || id.includes("%2f") || id.includes("%5c")) {
     return errorResponse("not_found", "unknown resource", 404, ctx);
   }
@@ -172,7 +185,7 @@ export function rejectUnsafeId(id: string, ctx: ManagementContext): Response | n
   return null;
 }
 
-export function decodePathSegment(raw: string): string | null {
+function decodePathSegment(raw: string): string | null {
   try {
     return decodeURIComponent(raw);
   } catch {
@@ -180,7 +193,7 @@ export function decodePathSegment(raw: string): string | null {
   }
 }
 
-export function paginatedEnvelope<T>(page: { items: T[]; nextCursor?: string; hasMore: boolean }, key: string) {
+function paginatedEnvelope<T>(page: { items: T[]; nextCursor?: string; hasMore: boolean }, key: string) {
   return {
     [key]: page.items,
     hasMore: page.hasMore,
@@ -188,10 +201,153 @@ export function paginatedEnvelope<T>(page: { items: T[]; nextCursor?: string; ha
   };
 }
 
+const MAX_PUBLIC_REQUEST_BYTES = 2 * 1024 * 1024;
+
+async function readBoundedPublicJson(req: Request): Promise<unknown> {
+  const lengthRaw = req.headers.get("content-length");
+  if (lengthRaw) {
+    const length = Number(lengthRaw);
+    if (!Number.isFinite(length) || length < 0 || length > MAX_PUBLIC_REQUEST_BYTES) {
+      throw new PublicEvidenceValidationError(
+        "public_request_too_large",
+        "public evidence request exceeds 2 MiB",
+      );
+    }
+  }
+  if (!req.body) {
+    throw new PublicEvidenceValidationError("public_request_body", "JSON body is required");
+  }
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_PUBLIC_REQUEST_BYTES) {
+      await reader.cancel();
+      throw new PublicEvidenceValidationError(
+        "public_request_too_large",
+        "public evidence request exceeds 2 MiB",
+      );
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return parseStrictPublicJson(bytes, "public evidence request");
+}
+
+function publicEventIds(raw: unknown): string[] {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new PublicEvidenceValidationError("public_request_body", "request body must be an object");
+  }
+  const keys = Object.keys(raw);
+  if (keys.length !== 1 || keys[0] !== "eventIds") {
+    throw new PublicEvidenceValidationError("public_request_body", "only eventIds is accepted");
+  }
+  const eventIds = (raw as { eventIds?: unknown }).eventIds;
+  if (!Array.isArray(eventIds) || !eventIds.every((value) => typeof value === "string")) {
+    throw new PublicEvidenceValidationError("public_request_body", "eventIds must be a string array");
+  }
+  return eventIds as string[];
+}
+
+function publicBundleValue(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new PublicEvidenceValidationError("public_request_body", "request body must be an object");
+  }
+  const keys = Object.keys(raw);
+  if (keys.length !== 1 || keys[0] !== "bundle") {
+    throw new PublicEvidenceValidationError("public_request_body", "only bundle is accepted");
+  }
+  return (raw as { bundle?: unknown }).bundle;
+}
+
+function publicErrorResponse(err: unknown, ctx: ManagementContext): Response {
+  if (err instanceof PublicEvidenceValidationError) {
+    const status = err.code === "community_cache_busy" ? 503 : 400;
+    const response = errorResponse(err.code, err.message, status, ctx);
+    if (status === 503) response.headers.set("Retry-After", "1");
+    return response;
+  }
+  const projected = projectionErrorResponse(err, ctx);
+  if (projected) return projected;
+  return errorResponse("public_evidence_internal", "internal public evidence failure", 500, ctx);
+}
+
 export async function handleLabRoutes(ctx: ManagementContext): Promise<Response | null> {
   const { url, req, config } = ctx;
   if (!url.pathname.startsWith("/api/lab")) return null;
-  if (url.pathname.startsWith("/api/lab/public")) return handleLabPublicRoutes(ctx);
+
+  if (req.method === "GET" && url.pathname === "/api/lab/public/community") {
+    try {
+      return jsonResponse(listCommunityEvidenceContext(), 200, req, config);
+    } catch (err) {
+      return publicErrorResponse(err, ctx);
+    }
+  }
+
+  if (req.method === "POST") {
+    if (url.pathname === "/api/lab/public/preview") {
+      try {
+        const body = await readBoundedPublicJson(req);
+        return jsonResponse(
+          previewLocalPublicEvidence({ eventIds: publicEventIds(body) }),
+          200,
+          req,
+          config,
+        );
+      } catch (err) {
+        return publicErrorResponse(err, ctx);
+      }
+    }
+    if (url.pathname === "/api/lab/public/export") {
+      try {
+        const body = await readBoundedPublicJson(req);
+        return jsonResponse(
+          exportLocalPublicEvidence({ eventIds: publicEventIds(body) }),
+          200,
+          req,
+          config,
+        );
+      } catch (err) {
+        return publicErrorResponse(err, ctx);
+      }
+    }
+    if (url.pathname === "/api/lab/public/verify") {
+      try {
+        const body = await readBoundedPublicJson(req);
+        const result = summarizePublicEvidenceVerification(publicBundleValue(body));
+        return jsonResponse(
+          result,
+          result.status === "cryptographically_valid" ? 200 : 400,
+          req,
+          config,
+        );
+      } catch (err) {
+        return publicErrorResponse(err, ctx);
+      }
+    }
+    if (url.pathname === "/api/lab/public/community/import") {
+      try {
+        const body = await readBoundedPublicJson(req);
+        return jsonResponse(
+          importCommunityEvidenceValue(publicBundleValue(body)),
+          200,
+          req,
+          config,
+        );
+      } catch (err) {
+        return publicErrorResponse(err, ctx);
+      }
+    }
+    return null;
+  }
 
   if (req.method !== "GET") return null;
 
@@ -282,12 +438,125 @@ export async function handleLabRoutes(ctx: ManagementContext): Promise<Response 
     }
   }
 
-  if (url.pathname === "/api/lab/observations"
-    || url.pathname === "/api/lab/events"
-    || url.pathname.startsWith("/api/lab/events/")
-    || url.pathname === "/api/lab/artifacts"
-    || url.pathname.startsWith("/api/lab/artifacts/")) {
-    return handleLabEvidenceRoutes(ctx);
+  if (url.pathname === "/api/lab/observations") {
+    const limit = parseLimit(url.searchParams.get("limit"), ctx);
+    if (limit instanceof Response) return limit;
+    const range = parseRange(url.searchParams.get("from"), url.searchParams.get("to"), ctx);
+    if (range instanceof Response) return range;
+    const layer = parseLayer(url.searchParams.get("layer"), ctx);
+    if (layer instanceof Response) return layer;
+    const outcome = parseOutcome(url.searchParams.get("outcome"), ctx);
+    if (outcome instanceof Response) return outcome;
+    const executionMode = parseExecutionMode(url.searchParams.get("executionMode"), ctx);
+    if (executionMode instanceof Response) return executionMode;
+    try {
+      const page = queryLabObservations({
+        subjectId: url.searchParams.get("subjectId")?.trim() || undefined,
+        layer,
+        suiteId: url.searchParams.get("suiteId")?.trim() || undefined,
+        scenarioId: url.searchParams.get("scenarioId")?.trim() || undefined,
+        outcome,
+        executionMode,
+        from: range.from,
+        to: range.to,
+      }, url.searchParams.get("cursor"), limit);
+      return jsonResponse(paginatedEnvelope(page, "observations"), 200, req, config);
+    } catch (err) {
+      const mapped = projectionErrorResponse(err, ctx);
+      if (mapped) return mapped;
+      return errorResponse("server_error", "internal lab read failure", 500, ctx);
+    }
+  }
+
+  if (url.pathname === "/api/lab/events") {
+    const limit = parseLimit(url.searchParams.get("limit"), ctx);
+    if (limit instanceof Response) return limit;
+    const range = parseRange(url.searchParams.get("from"), url.searchParams.get("to"), ctx);
+    if (range instanceof Response) return range;
+    const eventKind = parseEventKind(url.searchParams.get("eventKind"), ctx);
+    if (eventKind instanceof Response) return eventKind;
+    const excludedRaw = url.searchParams.get("excluded");
+    if (excludedRaw !== null && excludedRaw !== "true" && excludedRaw !== "false") {
+      return errorResponse("invalid_excluded", "excluded must be true or false", 400, ctx);
+    }
+    const excluded = excludedRaw === "true" ? true : excludedRaw === "false" ? false : undefined;
+    try {
+      const page = queryLabEvents({
+        eventKind,
+        subjectId: url.searchParams.get("subjectId")?.trim() || undefined,
+        from: range.from,
+        to: range.to,
+        excluded,
+      }, url.searchParams.get("cursor"), limit);
+      return jsonResponse(paginatedEnvelope(page, "events"), 200, req, config);
+    } catch (err) {
+      const mapped = projectionErrorResponse(err, ctx);
+      if (mapped) return mapped;
+      return errorResponse("server_error", "internal lab read failure", 500, ctx);
+    }
+  }
+
+  const eventMatch = url.pathname.match(/^\/api\/lab\/events\/([^/]+)$/);
+  if (eventMatch) {
+    const eventId = decodePathSegment(eventMatch[1]!);
+    if (eventId === null) return errorResponse("not_found", "unknown resource", 404, ctx);
+    const unsafe = rejectUnsafeId(eventId, ctx);
+    if (unsafe) return unsafe;
+    try {
+      const event = queryLabEventById(eventId);
+      if (!event) return errorResponse("not_found", "unknown event", 404, ctx);
+      return jsonResponse({ event }, 200, req, config);
+    } catch (err) {
+      const mapped = projectionErrorResponse(err, ctx);
+      if (mapped) return mapped;
+      return errorResponse("server_error", "internal lab read failure", 500, ctx);
+    }
+  }
+
+  if (url.pathname === "/api/lab/artifacts") {
+    const limit = parseLimit(url.searchParams.get("limit"), ctx);
+    if (limit instanceof Response) return limit;
+    const statusRaw = url.searchParams.get("status")?.trim();
+    const artifactClass = url.searchParams.get("artifactClass")?.trim() || undefined;
+    if (statusRaw && !["present", "corrupt", "purged_unavailable"].includes(statusRaw)) {
+      return errorResponse("invalid_status", "status must be present, corrupt, or purged_unavailable", 400, ctx);
+    }
+    if (artifactClass && !ARTIFACT_CLASSES.includes(artifactClass as (typeof ARTIFACT_CLASSES)[number])) {
+      return errorResponse(
+        "invalid_artifact_class",
+        "artifactClass must be a supported artifact class",
+        400,
+        ctx,
+      );
+    }
+    try {
+      const page = queryLabArtifacts({
+        status: statusRaw as "present" | "corrupt" | "purged_unavailable" | undefined,
+        artifactClass: artifactClass as import("../../lab/constants").ArtifactClass | undefined,
+      }, url.searchParams.get("cursor"), limit);
+      return jsonResponse(paginatedEnvelope(page, "artifacts"), 200, req, config);
+    } catch (err) {
+      const mapped = projectionErrorResponse(err, ctx);
+      if (mapped) return mapped;
+      return errorResponse("server_error", "internal lab read failure", 500, ctx);
+    }
+  }
+
+  const artifactMatch = url.pathname.match(/^\/api\/lab\/artifacts\/([^/]+)$/);
+  if (artifactMatch) {
+    const digest = decodePathSegment(artifactMatch[1]!);
+    if (digest === null) return errorResponse("not_found", "unknown resource", 404, ctx);
+    const unsafe = rejectUnsafeId(digest, ctx);
+    if (unsafe) return unsafe;
+    try {
+      const artifact = queryLabArtifactByDigest(digest);
+      if (!artifact) return errorResponse("not_found", "unknown artifact", 404, ctx);
+      return jsonResponse({ artifact }, 200, req, config);
+    } catch (err) {
+      const mapped = projectionErrorResponse(err, ctx);
+      if (mapped) return mapped;
+      return errorResponse("server_error", "internal lab read failure", 500, ctx);
+    }
   }
 
   return null;

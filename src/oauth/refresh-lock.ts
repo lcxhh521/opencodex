@@ -1,3 +1,4 @@
+import { assertDevinCliAdoptionOwnership } from "./devin";
 /**
  * Locked OAuth token refresh.
  *
@@ -344,11 +345,6 @@ export async function refreshGenericAccountWithLock(
     const generation = credentialGeneration(stored);
     try {
       if (deps.authorityCurrent && !deps.authorityCurrent()) throw new OAuthDiscoveryRefreshCancelledError();
-      // Devin login imports the OAuth runtime. Load its ownership check only
-      // when this refresh is for Devin, so the lock module is not on that cycle.
-      const assertDevinCliAdoptionOwnership = provider === "devin"
-        ? (await import("./devin")).assertDevinCliAdoptionOwnership
-        : undefined;
       const refreshed = await observeOAuthRefresh(provider, accountId, () => def.refresh(stored.refresh, deps.signal, stored, accountId), row);
       const fresh = merged(refreshed, stored);
       const outcome = await mergeAccountCredential(provider, accountId, fresh, {
@@ -356,7 +352,7 @@ export async function refreshGenericAccountWithLock(
         afterPrePersistRead: deps.afterPrePersistRead,
         // A mark that landed after this flight read the row is newer than the refresh: keep it.
         keepReauthMarkedAfterDispatch: !row.needsReauth,
-        ...(assertDevinCliAdoptionOwnership ? { assertOwnership: (store: AuthStore) => {
+        ...(provider === "devin" ? { assertOwnership: (store: AuthStore) => {
           if (store[provider]?.accounts.find(row => row.id === accountId)?.paused) throw new OAuthAccountPausedError();
           assertDevinCliAdoptionOwnership(store, provider, accountId, refreshed);
         } } : {}),

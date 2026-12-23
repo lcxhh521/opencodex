@@ -367,6 +367,18 @@ describe("ocx v2 keep-native-v1", () => {
 });
 
 describe("/api/v2 keepNativeChatGptOnV1", () => {
+  test("an unrelated agent-settings route locks its body in the same turn as before the feature-route split", async () => {
+    const { handleAgentSettingsRoutes } = await import("../../src/server/management/agent-settings-routes");
+    const url = new URL("http://localhost/api/injection-model");
+    const req = new Request(url, { method: "PUT", body: "[]" });
+    const pending = handleAgentSettingsRoutes({ req, url, config: {}, deps: {} } as never);
+    // Before the split no await preceded this route's body read, so the stream is already locked here.
+    expect(req.body?.locked).toBe(true);
+    const response = await pending;
+    expect(response?.status).toBe(400);
+    expect(await response?.json()).toMatchObject({ error: "body must be a JSON object" });
+  });
+
   test("the adjacent default-mode feature keeps its response and rejects v2-shaped writes", async () => {
     isolateHomes();
     const path = join(process.env.CODEX_HOME!, "config.toml");

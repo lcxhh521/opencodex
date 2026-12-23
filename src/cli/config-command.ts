@@ -1,5 +1,8 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { clearCodexAccountPin } from "../codex/account-priority";
+import { providerConfigSeed } from "../providers/derive";
+import { getProviderRegistryEntry } from "../providers/registry";
+import { markReasoningConfigWrite } from "../providers/user-reasoning-ladders";
 import { getConfigPath, mutatePersistedConfig, readConfigDiagnostics, sanitizeModelCostsForDisplay, saveConfig, validateConfigCandidate, withConfigMutationLockSync } from "../config";
 import { MALFORMED_CODEX_AUTH_METHOD_WARNING } from "../config/load-degrade";
 import { resolveMultiAgentModeByModel } from "../config/multi-agent-surface";
@@ -224,8 +227,8 @@ function normalizeVisionConfig(config: OcxConfig): OcxConfig {
   const vision = config.visionSidecar;
   if (!vision || vision.reasoning === undefined) return config;
   // Keep CLI import/set semantics aligned with the execution path: an omitted or blank model means
-  // the bounded OpenAI vision default, gpt-5.6-luna, not the Dashboard's web-search default.
-  const model = vision.model || "gpt-5.6-luna";
+  // the bounded OpenAI vision default, gpt-6-luna, not the Dashboard's web-search default.
+  const model = vision.model || "gpt-6-luna";
   const normalized = normalizeVisionReasoningForModel(model, vision.reasoning);
   if (normalized === undefined) delete vision.reasoning;
   else vision.reasoning = normalized;
@@ -315,6 +318,10 @@ export async function handleConfigCommand(argv: string[]): Promise<number> {
         const before = JSON.stringify(fresh);
         const candidate = structuredClone(fresh) as unknown as Record<string, unknown>;
         setPath(candidate, path, raw === undefined ? undefined : parseValue(raw), action === "unset");
+        markReasoningConfigWrite(candidate, pathSegments(path), action === "unset", fresh.providers, name => {
+          const preset = getProviderRegistryEntry(name);
+          return preset && providerConfigSeed(preset).modelReasoningEfforts;
+        });
         const config = validate(candidate);
         requireDedicatedPlaintextTransition(fresh, config);
         savedValue = action === "unset" ? null : getPath(config, path);

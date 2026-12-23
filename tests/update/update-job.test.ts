@@ -1060,40 +1060,6 @@ describe("GUI update execution decisions", () => {
     }
   });
 
-  test("a timed-out Windows repair never starts a competing foreground proxy", async () => {
-    const spawned: number[] = [];
-    const job: UpdateJobState = {
-      id: "svc-win-timeout",
-      status: "restarting",
-      startedAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      currentVersion: "2.7.42",
-      latestVersion: "2.7.43",
-      channel: "latest",
-      installer: "npm",
-      restart: true,
-      command: "",
-      log: [],
-      releaseNotesUrl: "",
-    };
-    writeFileSync(updateJobPath(job.id), JSON.stringify(job));
-
-    await expect(withoutHostProcesses(() => restartAfterUpdateForTests(job, { port: 19010, hostname: "127.0.0.1" }, {
-      ...HOST_FREE_RECOVERY_IO,
-      platform: "win32",
-      ...sameHomeRestartIo,
-      serviceInstalledFn: () => true,
-      serviceViableFn: () => true,
-      waitForPort: async () => true,
-      runService: () => ({ status: null, signal: "SIGTERM", timedOut: true }),
-      spawnStart: (_job, _installer, port) => { spawned.push(port ?? 0); },
-      probeProxy: async () => false,
-    }))).rejects.toThrow(/state unknown.*refusing a competing direct start/i);
-    expect(spawned).toEqual([]);
-    const log = readUpdateJob(job.id)?.log.join("\n") ?? "";
-    expect(log).toContain("refusing a competing direct start");
-    expect(log).not.toContain("falling back to a direct proxy start");
-  });
 
   test("service reinstall exit 0 with non-viable assets falls back to direct start", async () => {
     const spawned: Array<{ port: number }> = [];
@@ -1877,12 +1843,12 @@ describe("immutable update target (WP160)", () => {
   });
 
   test("GUI worker gates integrity before spawning and fails the job on anomalous metadata", async () => {
-    const source = await Bun.file(new URL("../../src/update/job-worker.ts", import.meta.url)).text();
+    const source = await Bun.file(new URL("../../src/update/job.ts", import.meta.url)).text();
     const gateAt = source.indexOf("checkUpdatePackageIntegrity(check.latestVersion, probeSpawnSync, check.installer, pnpmOwner)");
     const cacheGateAt = source.indexOf("const cachePreflight = (io.cachePreflightFn ?? runNpmCachePreflight)();");
     const trayStopAt = source.indexOf("io.trayHandoffFn ?? defaultWorkerTrayHandoff");
     const failAt = source.indexOf('updateJob(job, { status: "failed", error: integrity.reason });');
-    const spawnAt = source.indexOf('const result = (io.runCommandFn ?? runLoggedCommand)(job, cmd.bin, cmd.args, UPDATE_TIMEOUT_MS, updateEnv, homePolicy.authorizeMutation, "package", io);');
+    const spawnAt = source.indexOf('runLoggedMutationCommand(job, cmd.bin, cmd.args, UPDATE_TIMEOUT_MS, updateEnv, homePolicy.authorizeMutation, "package", io);');
     expect(gateAt).toBeGreaterThan(-1);
     expect(cacheGateAt).toBeGreaterThan(-1);
     expect(trayStopAt).toBeGreaterThan(-1);

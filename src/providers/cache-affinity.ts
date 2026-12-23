@@ -232,7 +232,7 @@ export function sweepExpiredProviderCacheAffinity(now: number): number {
  * unconsulted lanes from lingering.
  */
 export function reconcileProviderCacheAffinity(context: GenerationContext, providers?: Readonly<Record<string, OcxProviderConfig>>): number {
-  if (generationAlreadyReconciled(lastReconciledGeneration, context.generation)) return 0;
+  if (generationAlreadyReconciled(context.generation, lastReconciledGeneration)) return 0;
   lastReconciledGeneration = context.generation;
   if (providers) reconcileCacheAffinityIdentities(providers);
   let removed = 0;

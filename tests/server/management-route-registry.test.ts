@@ -314,7 +314,7 @@ describe("management route registry reconciliation", () => {
 
   test("data-key reveal is declared as a dashboard-session-only read", () => {
     expect(MANAGEMENT_ROUTES.find(route => route.method === "POST" && route.path === "/api/keys/reveal"))
-      .toMatchObject({ module: "server/management/api-key-routes", mutates: false, exempt: { reason: "session-only" } });
+      .toMatchObject({ module: "server/management/provider-key-routes", mutates: false, exempt: { reason: "session-only" } });
   });
 
   test("the constant-backed Hermes profile list is explicitly declared", () => {

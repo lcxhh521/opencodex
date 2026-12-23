@@ -284,11 +284,11 @@ let liveAccountQuotaKeys = new Set<string>();
 let liveProviderQuotaKeys = new Set<string>();
 
 export function mayCommitAccountQuotaKey(key: string, writerGeneration: number): boolean {
-  return generationWriterMayCommit(lastReconciledGeneration, writerGeneration, liveAccountQuotaKeys.has(key));
+  return generationWriterMayCommit(writerGeneration, lastReconciledGeneration, () => liveAccountQuotaKeys.has(key));
 }
 
 export function mayCommitProviderQuotaKey(key: string, writerGeneration: number): boolean {
-  return generationWriterMayCommit(lastReconciledGeneration, writerGeneration, liveProviderQuotaKeys.has(key));
+  return generationWriterMayCommit(writerGeneration, lastReconciledGeneration, () => liveProviderQuotaKeys.has(key));
 }
 
 export interface ProviderAccountQuota {
@@ -589,7 +589,7 @@ export function sweepExpiredProviderAccountQuotaRows(now = Date.now()): number {
 }
 
 export function reconcileProviderAccountQuotaRows(context: GenerationContext): number {
-  if (generationAlreadyReconciled(lastReconciledGeneration, context.generation)) return 0;
+  if (generationAlreadyReconciled(context.generation, lastReconciledGeneration)) return 0;
   hydrateAccountQuotaCache();
   let removed = 0;
   for (const key of accountQuotaCache.keys()) {

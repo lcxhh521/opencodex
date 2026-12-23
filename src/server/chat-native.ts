@@ -1,7 +1,7 @@
 import { sealCredentialRefusal } from "./credential-recovery-attempt";
 import { recordSessionInspectorPayload, wrapSessionInspectorResponse } from "../session-inspector/request-log-hook";
 import { retainAdapterFailureResponse } from "./responses/image-context-recovery";
-import { recordUpstreamProviderErrorDetail } from "./request-log-failure-detail";
+import { recordSyntheticReplayRefusal, recordUpstreamProviderErrorDetail } from "./request-log-failure-detail";
 import { normalizeNativeChatContent } from "../adapters/openai-chat/native-content";
 import { attachComboFailureEvidence, ownedChatErrorPayload, type ClientErrorContract } from "../lib/client-error-body";
 import type { FailureVerdictSink } from "../chat/failure-verdict";
@@ -22,7 +22,8 @@ import {
   isChatCompletionsStreamError,
 } from "../chat/outbound";
 import { applyChatEffortCap, chatCollabSurface, effortCapAppliesTo, resolvePinnedEffort, supportedLadderFor, supportsPersistent } from "./effort-policy";
-import { isPersistentReasoningEffort, mapReasoningEffort } from "../reasoning-effort";
+import { isNewReasoningLevel, isPersistentReasoningEffort, mapReasoningEffort } from "../reasoning-effort";
+import { newReasoningLevelVerdict } from "./new-reasoning-level";
 import {
   classifyError,
   cyberPolicyErrorType,
@@ -175,6 +176,11 @@ function normalizePinnedChatEffort(options: HandleNativeChatOptions): void {
     ? resolvePinnedEffort(route, selector, config)
     : undefined;
   let normalizeForWire = persistent;
+  // A level this target does not list is left out, as on the Responses route (#10031).
+  if (from !== undefined && isNewReasoningLevel(from) && newReasoningLevelVerdict(route, config, from) === "not-listed") {
+    delete chatBody.reasoning_effort;
+    logCtx.requestedEffort = `${from}->none`;
+  }
   if (pinned !== undefined) {
     logCtx.requestedEffort = from ? `${from}->${pinned}` : pinned;
     if (pinned === "none") delete chatBody.reasoning_effort;
@@ -917,7 +923,7 @@ export async function runNativeChatAttempt(
       // the upstream body stays upstream evidence.
       logCtx.errorCode = refusalCode;
       logCtx.causeHint = "transport-ambiguous";
-      if (isReplayRefusalResponse(response)) logCtx.terminalSource = "synthetic";
+      recordSyntheticReplayRefusal(logCtx, response);
     } else if (isCyberPolicyCode(upstreamCode) || classified.code === CYBER_POLICY_ERROR_CODE) {
       classified.code = CYBER_POLICY_ERROR_CODE;
       classified.type = cyberPolicyErrorType(upstreamType);

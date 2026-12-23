@@ -3,18 +3,17 @@ import { readFileSync } from "node:fs";
 import { repoPath } from "../helpers/repo-root";
 
 const writerContracts: Record<string, string[]> = {
-  "src/server/management/v2-feature-put-route.ts": ["multiAgentMode", "keepNativeChatGptOnV1"],
-  "src/server/management/injection-model-routes.ts": [
+  "src/server/management/agent-feature-routes.ts": ["multiAgentMode", "keepNativeChatGptOnV1"],
+  "src/server/management/agent-settings-routes.ts": [
     "syncCodexSubagentDefaults", "injectionModel", "injectionEffort", "injectionPrompt",
+    "subagentModelFallback", "subagentModelFallbackPollMs", "grokExcludedModels",
   ],
-  "src/server/management/agent-model-policy-routes.ts": ["subagentModelFallback", "subagentModelFallbackPollMs"],
-  "src/server/management/grok-agent-routes.ts": ["grokExcludedModels"],
   "src/server/management/claude-desktop-config-writers.ts": ["clientIntegrations"],
-  "src/server/management/settings-put-route.ts": [
+  "src/server/management/config-routes.ts": [
     "streamMode", "codexAutoStart", "appOwnedMemoryBudgetMb", "codexAccountNamespaces",
     "codexAccountPickerEnabled", "oauthOpenBrowser",
   ],
-  "src/server/management/combo-collection-routes.ts": ["combos"],
+  "src/server/management/combo-routes.ts": ["combos"],
   "src/server/management/routing-profile-routes.ts": ["routingProfiles"],
   "src/providers/context-cap.ts": ["providerContextCaps"],
   "src/codex/account-priority.ts": ["codexAccountPriorities", "activeCodexAccountPinned"],
@@ -56,7 +55,7 @@ test("every enumerated top-level deletion writer records config rebase provenanc
       expect(source.includes(configCall) || source.includes(cliCall),
         `${path} must record deletion provenance for ${key}`).toBe(true);
     }
-    if (path.endsWith("agent-model-policy-routes.ts")) {
+    if (path.endsWith("agent-settings-routes.ts")) {
       expect(source).toContain("deleteConfigTopLevelKey(config, key)");
     }
   }

@@ -7,9 +7,11 @@ export function manualUpdateFailureGuidance(command: {
 export function npmUpdateFailureGuidance(failure: {
   phase?: string;
   rolledBack?: boolean;
+  code?: string;
   pkgName: string;
   version?: string;
   tag?: string;
+  platform?: NodeJS.Platform;
 }): { previousVersionKept: boolean; lines: string[] };
 export const GUI_UPDATE_FAILURE_NEXT_STEP: string;
 type StopReason = import("../cli/stop-report").StopServiceReason;
@@ -21,4 +23,3 @@ export function readDashboardStopReason(token: string | null, result: ChildResul
 export function readDashboardProxyDown(token: string | null, result: ChildResult): "service" | "direct" | null;
 export function readDashboardProxyRestored(token: string | null, result: ChildResult): "service" | null;
 export function dashboardStopFailureMessage(reason: unknown, proxyDown?: "service" | "direct" | null, proxyRestored?: "service" | null): string | null;
-export function dashboardTimeoutFailureMessage(timeoutMs: number): string;

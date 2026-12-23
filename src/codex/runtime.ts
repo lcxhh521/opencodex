@@ -1,9 +1,10 @@
 import { execFile, execFileSync } from "node:child_process";
 import { closeSync, constants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, unlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, isAbsolute, join } from "node:path";
 import { codexLaunchProjectAliasIsOwned } from "../cli/codex-launch-ownership";
 import { atomicWriteFile, getConfigDir } from "../config";
+import { isSpawnableCodexCandidate } from "./exec-invocation";
 import type { SpawnInvocation } from "../lib/win-exec";
 import {
   CodexExecTrustError,
@@ -17,71 +18,14 @@ import {
   withCodexCliSelectionParentWriteAsync,
   CodexCliSelectionMutationBusyError,
 } from "./cli-update-selection-gate";
+import { resolveCodexHomeDir } from "./home";
 import { withConfigWriteLock } from "./config-write-lock";
+import { decodeOverlayState } from "./shim-state-file";
 import { redactSecretString, redactUserPath } from "../lib/redact";
-import {
-  UNCLAMPABLE_REASONING_EFFORTS,
-  codexRuntimeClampStatePath,
-  effortClampAppliesToRuntime,
-  liveRemovedEfforts,
-  loadLastEffortClamp,
-  persistEffortClamp,
-} from "./runtime-clamp";
-export {
-  UNCLAMPABLE_REASONING_EFFORTS,
-  codexRuntimeClampStatePath,
-  effortClampAppliesToRuntime,
-  liveRemovedEfforts,
-  loadLastEffortClamp,
-  persistEffortClamp,
-};
-import {
-  codexVersionSupportsPersistent,
-  compareCodexVersions,
-  parseCodexVersionOutput,
-} from "./runtime-version";
-export { codexVersionSupportsPersistent, compareCodexVersions, parseCodexVersionOutput };
-import {
-  probeVersion,
-  probeVersionAsync,
-  type VersionProbeResult,
-} from "./runtime-version-probe";
-import {
-  installedCodexCandidates,
-  macCodexAppIdentityMatches,
-  pathCandidates,
-  shimCandidates,
-} from "./runtime-candidates";
-export { macCodexAppIdentityMatches };
-import {
-  clearPersistedCodexRuntime,
-  clearPersistedCodexRuntimeAsync,
-  loadPersistedCodexRuntime,
-  observeCodexRuntimeSelection,
-  parsePersistedCodexRuntime,
-  persistCodexRuntime,
-  persistCodexRuntimeAsync,
-  persistCodexRuntimeIfUnchanged,
-  persistedCodexRuntimeIsPinned,
-  type CodexRuntimeSelectionStamp,
-  type RestoreRuntimeSelection,
-} from "./runtime-selection-file";
-export {
-  clearPersistedCodexRuntime,
-  clearPersistedCodexRuntimeAsync,
-  loadPersistedCodexRuntime,
-  observeCodexRuntimeSelection,
-  parsePersistedCodexRuntime,
-  persistCodexRuntime,
-  persistCodexRuntimeAsync,
-  persistCodexRuntimeIfUnchanged,
-  persistedCodexRuntimeIsPinned,
-  type CodexRuntimeSelectionStamp,
-  type RestoreRuntimeSelection,
-};
 import { SUBPROCESS_KILL_GRACE_MS, waitForSubprocessExit } from "../lib/bounded-subprocess";
 import { isPassiveRead } from "../lib/passive-read";
-import { windowsInstallRoot } from "./runtime-install-candidates";
+import { initializeConfigOwnership } from "../lib/config-ownership";
+import { nativeCodexInstallCandidates, windowsInstallRoot } from "./runtime-install-candidates";
 
 export type CodexRuntimeSource =
   | "environment"
@@ -240,8 +184,9 @@ export interface PersistedCodexRuntimeState {
 }
 
 const PERSIST_FILE = "codex-runtime.json";
+const CLAMP_PERSIST_FILE = "codex-runtime-clamp.json";
 /** Probe rejection for an absolute candidate whose file is gone. Matched when retiring a dead pin (#4035). */
-export const PATH_MISSING_REASON = "path does not exist";
+const PATH_MISSING_REASON = "path does not exist";
 
 /**
  * Probe rejection when the selected command cannot even be spawned. Distinct
@@ -253,7 +198,7 @@ export const PATH_MISSING_REASON = "path does not exist";
  */
 export const CODEX_PROGRAM_NOT_FOUND_REASON = "program not found (ENOENT)";
 
-export function cloneAndDeepFreeze<T>(value: T): DeepReadonly<T> {
+function cloneAndDeepFreeze<T>(value: T): DeepReadonly<T> {
   const clone = (current: unknown): unknown => {
     if (Array.isArray(current)) return current.map(clone);
     if (current && typeof current === "object") {
@@ -271,9 +216,94 @@ export function cloneAndDeepFreeze<T>(value: T): DeepReadonly<T> {
   return freeze(clone(value)) as DeepReadonly<T>;
 }
 
+function isCodexRuntimeSource(value: unknown): value is CodexRuntimeSource {
+  return value === "environment"
+    || value === "configured"
+    || value === "shim"
+    || value === "installed"
+    || value === "path"
+    || value === "fallback";
+}
+
+function isCodexRuntimePinOrigin(value: unknown): value is CodexRuntimePinOrigin {
+  return value === "pinned" || value === "discovered";
+}
 
 export function codexRuntimeStatePath(configDir: string = getConfigDir()): string {
   return join(configDir, PERSIST_FILE);
+}
+
+export function codexRuntimeClampStatePath(configDir: string = getConfigDir()): string {
+  return join(configDir, CLAMP_PERSIST_FILE);
+}
+
+interface PersistedClampState extends EffortClampDiagnostic {
+  version: 1;
+  updatedAt: string;
+}
+
+interface LoadedEffortClampDiagnostic {
+  runtimePath: string;
+  runtimeVersion: string | null;
+  removedEfforts: string[];
+  affectedModels: string[];
+}
+
+export function loadLastEffortClamp(
+  deps: ResolveCodexRuntimeDeps = {},
+): LoadedEffortClampDiagnostic | null {
+  const configDir = deps.configDir ?? getConfigDir();
+  const read = deps.readFileSync ?? ((path, encoding) => readFileSync(path, encoding));
+  try {
+    const raw = JSON.parse(read(codexRuntimeClampStatePath(configDir), "utf8")) as PersistedClampState;
+    if (raw?.version !== 1 || !Array.isArray(raw.removedEfforts)) return null;
+    return {
+      runtimePath: typeof raw.runtimePath === "string" ? raw.runtimePath : "codex",
+      runtimeVersion: typeof raw.runtimeVersion === "string" ? raw.runtimeVersion : null,
+      removedEfforts: raw.removedEfforts.filter((item): item is string => typeof item === "string"),
+      affectedModels: Array.isArray(raw.affectedModels)
+        ? raw.affectedModels.filter((item): item is string => typeof item === "string")
+        : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Return whether a nonempty observation changed, so catalog notices share persistence's identity. */
+export function persistEffortClamp(
+  diagnostic: EffortClampDiagnostic | null,
+  deps: ResolveCodexRuntimeDeps = {},
+): boolean {
+  const configDir = deps.configDir ?? getConfigDir();
+  const path = codexRuntimeClampStatePath(configDir);
+  if (!diagnostic || diagnostic.removedEfforts.length === 0) {
+    try {
+      unlinkSync(path);
+    } catch {
+      /* absent is fine */
+    }
+    return false;
+  }
+  // This is an observation, not a heartbeat: rewriting updatedAt on every sync both churns disk
+  // and makes identical clamps look new after restart. Compare sets, not catalog enumeration order.
+  const previous = loadLastEffortClamp(deps);
+  const setKey = (values: readonly string[]) => JSON.stringify([...new Set(values)].sort());
+  if (previous && previous.runtimePath === diagnostic.runtimePath
+    && previous.runtimeVersion === diagnostic.runtimeVersion
+    && setKey(previous.removedEfforts) === setKey(diagnostic.removedEfforts)
+    && setKey(previous.affectedModels) === setKey(diagnostic.affectedModels)) return false;
+  const payload: PersistedClampState = {
+    version: 1,
+    updatedAt: new Date((deps.now ?? Date.now)()).toISOString(),
+    runtimePath: diagnostic.runtimePath,
+    runtimeVersion: diagnostic.runtimeVersion,
+    removedEfforts: diagnostic.removedEfforts,
+    affectedModels: diagnostic.affectedModels,
+  };
+  mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  atomicWriteFile(path, `${JSON.stringify(payload, null, 2)}\n`);
+  return true;
 }
 
 export function displayCodexRuntimePath(command: string): string {
@@ -281,6 +311,370 @@ export function displayCodexRuntimePath(command: string): string {
   return redactUserPath(command);
 }
 
+export function parseCodexVersionOutput(raw: string): string | null {
+  const text = String(raw || "").trim();
+  if (!text) return null;
+  const match = text.match(/\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/);
+  return match?.[1] ?? null;
+}
+
+/** Compare dotted Codex versions. Returns negative if a < b. */
+export function compareCodexVersions(a: string | null, b: string | null): number {
+  if (!a && !b) return 0;
+  if (!a) return -1;
+  if (!b) return 1;
+  const parse = (value: string) => {
+    const dash = value.indexOf("-");
+    const core = dash < 0 ? value : value.slice(0, dash);
+    const pre = dash < 0 ? "" : value.slice(dash + 1);
+    const parts = core.split(".").map(part => Number.parseInt(part, 10) || 0);
+    // SemVer prerelease identifiers are '.'-separated; keep hyphenated ids intact.
+    const preParts = pre
+      ? pre.split(".").map(part => (/^\d+$/.test(part) ? Number.parseInt(part, 10) : part))
+      : [];
+    return { parts, preParts };
+  };
+  const left = parse(a);
+  const right = parse(b);
+  const len = Math.max(left.parts.length, right.parts.length);
+  for (let i = 0; i < len; i += 1) {
+    const diff = (left.parts[i] ?? 0) - (right.parts[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  if (left.preParts.length === 0 && right.preParts.length > 0) return 1;
+  if (left.preParts.length > 0 && right.preParts.length === 0) return -1;
+  const preLen = Math.max(left.preParts.length, right.preParts.length);
+  for (let i = 0; i < preLen; i += 1) {
+    const lp = left.preParts[i];
+    const rp = right.preParts[i];
+    if (lp === undefined) return -1;
+    if (rp === undefined) return 1;
+    if (typeof lp === "number" && typeof rp === "number") {
+      if (lp !== rp) return lp - rp;
+      continue;
+    }
+    if (typeof lp === "number") return -1; // numeric < non-numeric (SemVer)
+    if (typeof rp === "number") return 1;
+    if (lp < rp) return -1;
+    if (lp > rp) return 1;
+  }
+  return 0;
+}
+
+/** Codex understands persistent_turn_budget from 0.177, even with an older bundled catalog. */
+export function codexVersionSupportsPersistent(version: string | null): boolean {
+  return compareCodexVersions(version, "0.177.0") >= 0;
+}
+
+/** Codex accepts arbitrary nonempty custom reasoning levels from 0.138. */
+export function codexVersionSupportsCustomEfforts(version: string | null): boolean {
+  return compareCodexVersions(version, "0.138.0") >= 0;
+}
+
+/** Parse already-observed runtime-selection bytes without consulting the filesystem. */
+export function parsePersistedCodexRuntime(
+  bytes: string | Uint8Array,
+): DeepReadonly<PersistedCodexRuntimeState> | null {
+  try {
+    const text = typeof bytes === "string" ? bytes : Buffer.from(bytes).toString("utf8");
+    const raw = JSON.parse(text) as Partial<PersistedCodexRuntimeState>;
+    if (raw.version !== 1 || typeof raw.command !== "string" || !raw.command.trim()) return null;
+    if (!isCodexRuntimeSource(raw.source) || typeof raw.updatedAt !== "string") return null;
+    if (raw.selectedVersion !== undefined
+      && raw.selectedVersion !== null
+      && typeof raw.selectedVersion !== "string") return null;
+    // Absent origin is legal (pre-field files). A present value that is neither
+    // literal makes the whole record invalid, same as every other field.
+    if (raw.origin !== undefined && !isCodexRuntimePinOrigin(raw.origin)) return null;
+    return cloneAndDeepFreeze(raw as PersistedCodexRuntimeState);
+  } catch {
+    return null;
+  }
+}
+
+export function loadPersistedCodexRuntime(
+  deps: ResolveCodexRuntimeDeps = {},
+): DeepReadonly<PersistedCodexRuntimeState> | null {
+  const configDir = deps.configDir ?? getConfigDir();
+  const read = deps.readFileSync ?? ((path, encoding) => readFileSync(path, encoding));
+  try {
+    return parsePersistedCodexRuntime(read(codexRuntimeStatePath(configDir), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True only when the operator intentionally pinned this runtime.
+ *
+ * A record with no origin is NOT pinned: every such file predates this field
+ * and was written by resolveAndPersistCodexRuntime, which is auto-discovery.
+ * Reading a missing origin as an intentional pin would leave issue 4204
+ * unfixed on exactly the installs that have it — the still-runnable 0.135.0
+ * CLI that kept winning over a 0.153.4 Desktop runtime sitting right there.
+ */
+export function persistedCodexRuntimeIsPinned(
+  state: DeepReadonly<PersistedCodexRuntimeState> | null | undefined,
+): boolean {
+  return state?.origin === "pinned";
+}
+
+/**
+ * Persist the selected Codex runtime.
+ *
+ * `origin` defaults to "pinned" ON PURPOSE: a direct call is a deliberate
+ * selection. src/cli/doctor.ts calls this from `doctor --fix`. The automatic
+ * discovery path is resolveAndPersistCodexRuntime, which passes "discovered"
+ * explicitly. Flipping the default would make doctor --fix look like an
+ * accident, and a later resolve would silently replace the operator's choice
+ * (issue 4204).
+ */
+export function persistCodexRuntime(
+  runtime: ResolvedCodexRuntime,
+  deps: ResolveCodexRuntimeDeps = {},
+  origin: CodexRuntimePinOrigin = "pinned",
+): void {
+  withSelectionWrite(deps, () => writeCodexRuntimeSelection(runtimeSelectionBytes(runtime, deps, origin), deps));
+}
+
+/** The worker gate and the advisory file lock protect different sets of writers. */
+function withSelectionWrite<T>(deps: ResolveCodexRuntimeDeps, commit: () => T, onMissingParent?: () => T): T {
+  // A cli-update worker holds the shared selection gate from its final process
+  // scan through its installer spawn; this write must not slip into that
+  // window, so a held gate is an immediate busy rather than a wait. Checked
+  // BEFORE the mkdir and the resolve-cache invalidation so a busy refusal
+  // changes nothing at all.
+  const selectionWrite = beginCodexCliSelectionParentWrite(deps.configDir);
+  if (!selectionWrite.entered) throw new CodexCliSelectionMutationBusyError();
+  try {
+    const dir = deps.configDir ?? getConfigDir();
+    if (!onMissingParent) {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      // Ownership can only be claimed while the home is empty, and the lock below lives in it.
+      initializeConfigOwnership(dir);
+    }
+    const result = withConfigWriteLock(codexRuntimeStatePath(dir), commit);
+    if (result.ok) return result.value;
+    if (result.error === "locked") throw new CodexCliSelectionMutationBusyError();
+    if (onMissingParent && result.error === "missing-parent") return onMissingParent();
+    throw new Error("Cannot lock the Codex runtime selection file.");
+  } finally {
+    selectionWrite.exit();
+  }
+}
+
+function runtimeSelectionBytes(runtime: ResolvedCodexRuntime, deps: ResolveCodexRuntimeDeps, origin: CodexRuntimePinOrigin): string {
+  const payload: PersistedCodexRuntimeState = {
+    version: 1,
+    command: runtime.command,
+    source: runtime.source,
+    selectedVersion: runtime.version,
+    updatedAt: new Date((deps.now ?? Date.now)()).toISOString(),
+    origin,
+  };
+  return `${JSON.stringify(payload, null, 2)}\n`;
+}
+
+function writeCodexRuntimeSelection(bytes: string | null, deps: ResolveCodexRuntimeDeps): void {
+  const configDir = deps.configDir ?? getConfigDir();
+  // Invalidate process authority before the persisted replacement is visible.
+  clearCodexRuntimeResolveCache();
+  if (bytes === null) unlinkSync(codexRuntimeStatePath(configDir));
+  else atomicWriteFile(codexRuntimeStatePath(configDir), bytes);
+}
+
+export interface CodexRuntimeSelectionStamp { readonly bytes: string | null; readonly envPath: string | undefined }
+
+/** Capture bytes and override before the probes so a later writer cannot be overwritten. */
+export function observeCodexRuntimeSelection(deps: ResolveCodexRuntimeDeps = {}): CodexRuntimeSelectionStamp {
+  const read = deps.readFileSync ?? ((path: string, encoding: "utf8") => readFileSync(path, encoding));
+  let bytes: string | null;
+  try { bytes = read(codexRuntimeStatePath(deps.configDir ?? getConfigDir()), "utf8"); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    bytes = null;
+  }
+  return { bytes, envPath: (deps.env ?? process.env).CODEX_CLI_PATH };
+}
+
+export type RestoreRuntimeSelection = () => boolean;
+
+export function persistCodexRuntimeIfUnchanged(runtime: ResolvedCodexRuntime, observed: CodexRuntimeSelectionStamp,
+  deps: ResolveCodexRuntimeDeps = {}, origin: CodexRuntimePinOrigin = "pinned", confirmSaved?: () => boolean,
+  onConfirmed?: (restore: RestoreRuntimeSelection) => void): boolean {
+  return withSelectionWrite(deps, () => {
+    const bytes = runtimeSelectionBytes(runtime, deps, origin);
+    const current = observeCodexRuntimeSelection(deps);
+    if (current.bytes !== observed.bytes || current.envPath !== observed.envPath) return false;
+    writeCodexRuntimeSelection(bytes, deps);
+    if (!confirmSaved) return true;
+    // Keep both locks through confirmation and rollback. A non-cooperating writer can
+    // still change the selection, so undo only our exact write on rejection or exception.
+    let accepted = false;
+    try {
+      const saved = observeCodexRuntimeSelection(deps);
+      accepted = saved.bytes === bytes && saved.envPath === observed.envPath && confirmSaved();
+    } finally {
+      const after = observeCodexRuntimeSelection(deps);
+      if (after.bytes !== bytes) accepted = false;
+      else if (!accepted || after.envPath !== observed.envPath) {
+        writeCodexRuntimeSelection(observed.bytes, deps);
+        accepted = false;
+      }
+    }
+    // Publication can fail after the CLI probe. Give the publisher a one-shot
+    // restore for this exact write without holding either lock across its awaits.
+    if (accepted && onConfirmed && bytes !== observed.bytes) {
+      let used = false;
+      const target = { configDir: deps.configDir ?? getConfigDir() };
+      onConfirmed(() => {
+        if (used) return false;
+        used = true;
+        return withSelectionWrite(target, () => {
+          if (observeCodexRuntimeSelection(target).bytes !== bytes) return false;
+          writeCodexRuntimeSelection(observed.bytes, target);
+          return true;
+        });
+      });
+    }
+    return accepted;
+  });
+}
+
+/**
+ * Delete `codex-runtime.json`. Used to retire a pin whose path no longer exists, so a
+ * later resolve stops re-probing it (#4035).
+ *
+ * Invalidates the process resolve memo the same way `persistCodexRuntime` does: the memo
+ * folds the persisted `updatedAt` into its key, and a removed file has no stamp to fold.
+ */
+export function clearPersistedCodexRuntime(deps: ResolveCodexRuntimeDeps = {}): void {
+  // Same gate as persistCodexRuntime, checked before the cache invalidation
+  // and outside the swallowing catch: a busy refusal must stay an error, not
+  // become a silent "already removed".
+  withSelectionWrite(deps, () => {
+    const configDir = deps.configDir ?? getConfigDir();
+    clearCodexRuntimeResolveCache();
+    try {
+      unlinkSync(codexRuntimeStatePath(configDir));
+    } catch (error) {
+      // An already-missing file is the success case: the pin is gone, which is the point.
+      // Anything else means the pin SURVIVES and stays authoritative, so every later
+      // resolve re-probes the same dead path — #4035 unfixed, silently. Say so once.
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT") return;
+      console.warn(
+        `[opencodex] Could not remove the stale Codex runtime pin at ${displayCodexRuntimePath(codexRuntimeStatePath(configDir))}`
+        + ` (${code ?? "unknown error"}). It will be re-probed until the file is removed.`,
+      );
+    }
+  }, clearCodexRuntimeResolveCache);
+}
+
+export async function persistCodexRuntimeAsync(runtime: ResolvedCodexRuntime, deps: ResolveCodexRuntimeDeps = {},
+  origin: CodexRuntimePinOrigin = "pinned"): Promise<void> {
+  await withCodexCliSelectionParentWriteAsync(() => persistCodexRuntime(runtime, deps, origin), deps);
+}
+export async function clearPersistedCodexRuntimeAsync(deps: ResolveCodexRuntimeDeps = {}): Promise<void> {
+  await withCodexCliSelectionParentWriteAsync(() => clearPersistedCodexRuntime(deps), deps);
+}
+
+type VersionProbeResult = { ok: true; version: string | null; macAppBundle?: boolean } | { ok: false; reason: string };
+
+/** Checks that need no exec; a non-null answer settles the candidate without running `--version`. */
+function versionProbePrecheck(command: string, deps: ResolveCodexRuntimeDeps): VersionProbeResult | null {
+  const platform = deps.platform ?? process.platform;
+  if (command.includes("/") || command.includes("\\") || /^[A-Za-z]:/.test(command)) {
+    const exists = deps.existsSync ?? existsSync;
+    if (!exists(command)) return { ok: false, reason: PATH_MISSING_REASON };
+    if (!isSpawnableCodexCandidate(command, platform)) {
+      return { ok: false, reason: "not a spawnable Codex launcher on this platform" };
+    }
+  }
+  // The prompt probe needs a spawnable candidate, not a version. Running
+  // `codex --version` here is ~1s of blocking exec per candidate; on the
+  // dashboard probe that cost made Windows report Codex as missing even when
+  // the App install was sitting under LOCALAPPDATA/OpenAI/Codex/bin (issue 4458).
+  if (!macCodexAppIdentityMatches(command, deps)) {
+    return { ok: false, reason: "Codex app bundle identity mismatch or unavailable" };
+  }
+  if (deps.probeVersion === false) return { ok: true, version: null };
+  return null;
+}
+
+/** The sync and async probes differ only in which exec-boundary check builds this invocation. */
+function codexExecBoundaryDeps(deps: ResolveCodexRuntimeDeps) {
+  return {
+    env: deps.env,
+    platform: deps.platform,
+    exists: deps.existsSync,
+    executable: deps.executable,
+    realpath: deps.realpath,
+    macBundleTrustReason: deps.macBundleTrustReason,
+  };
+}
+
+function versionProbeInvocation(deps: ResolveCodexRuntimeDeps, probeHome: string, invocation: SpawnInvocation) {
+  return {
+    file: invocation.file,
+    args: invocation.args,
+    options: {
+      encoding: "utf8" as const,
+      stdio: ["ignore", "pipe", "ignore"] as ["ignore", "pipe", "ignore"],
+      timeout: 8_000,
+      windowsHide: true,
+      env: { ...(deps.env ?? process.env), CODEX_HOME: probeHome },
+      ...invocation.options,
+    },
+  };
+}
+
+function versionProbeOutput(output: string, macAppBundle: boolean): VersionProbeResult {
+  const version = parseCodexVersionOutput(output);
+  if (!version) return { ok: false, reason: "unrecognized --version output" };
+  return { ok: true, version, macAppBundle };
+}
+
+function versionProbeError(error: unknown, probeHome: string | undefined): VersionProbeResult {
+  if (!probeHome) return { ok: false, reason: "probe sandbox unavailable" };
+  if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+    return { ok: false, reason: CODEX_PROGRAM_NOT_FOUND_REASON };
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  const redacted = redactUserPath(redactSecretString(message)).slice(0, 160);
+  return { ok: false, reason: `failed --version (${redacted})` };
+}
+
+function removeProbeHome(probeHome: string | undefined): void {
+  if (!probeHome) return;
+  // Nested catch: a transient Windows EBUSY must never mask the probe result.
+  try { rmSync(probeHome, { recursive: true, force: true }); } catch { /* best effort */ }
+}
+
+function probeVersion(command: string, deps: ResolveCodexRuntimeDeps): VersionProbeResult {
+  const settled = versionProbePrecheck(command, deps);
+  if (settled) return settled;
+  const exec = deps.execFileSync ?? (execFileSync as unknown as RuntimeExecFile);
+  // Sandbox the probe's CODEX_HOME: a real Codex CLI creates state (tmp/, logs) under
+  // CODEX_HOME even for `--version`, and the probe inherits the caller's env — so a
+  // read-only `ocx status` would dirty the user's CODEX_HOME. Redirect it to a
+  // throwaway dir; if the sandbox cannot be created, skip the probe rather than
+  // probe with the inherited env (keeps probeVersion total: it never throws).
+  let probeHome: string | undefined;
+  try {
+    probeHome = mkdtempSync(join(tmpdir(), "ocx-codex-probe-"));
+    const target = validatedCodexExecTarget(command, ["--version"], codexExecBoundaryDeps(deps));
+    const { file, args, options } = versionProbeInvocation(deps, probeHome, target.invocation);
+    return versionProbeOutput(exec(file, args, options), target.macAppBundle);
+  } catch (error) {
+    if (error instanceof CodexExecTrustError) {
+      return { ok: false, reason: redactUserPath(redactSecretString(error.message)).slice(0, 160) };
+    }
+    return versionProbeError(error, probeHome);
+  } finally {
+    removeProbeHome(probeHome);
+  }
+}
 
 export const execCodexFileAsync: RuntimeExecFileAsync = (file, args, options) =>
   new Promise((resolve, reject) => {
@@ -328,14 +722,330 @@ export const execCodexFileAsync: RuntimeExecFileAsync = (file, args, options) =>
     if (options.signal?.aborted) abort();
   });
 
+/** probeVersion with the same sandbox and outcomes, but the exec never holds the event loop. */
+async function probeVersionAsync(command: string, deps: ResolveCodexRuntimeDeps): Promise<VersionProbeResult> {
+  const settled = versionProbePrecheck(command, deps);
+  if (settled) return settled;
+  const exec = deps.execFile ?? execCodexFileAsync;
+  let probeHome: string | undefined;
+  try {
+    probeHome = mkdtempSync(join(tmpdir(), "ocx-codex-probe-"));
+    const target = await validatedCodexExecTargetAsync(command, ["--version"], {
+      ...codexExecBoundaryDeps(deps),
+      macBundleTrustReasonAsync: deps.macBundleTrustReasonAsync,
+      signal: deps.signal,
+    });
+    const { file, args, options } = versionProbeInvocation(deps, probeHome, target.invocation);
+    return versionProbeOutput(await exec(file, args, { ...options, signal: deps.signal }), target.macAppBundle);
+  } catch (error) {
+    if (error instanceof CodexExecTrustError) {
+      return { ok: false, reason: redactUserPath(redactSecretString(error.message)).slice(0, 160) };
+    }
+    return versionProbeError(error, probeHome);
+  } finally {
+    removeProbeHome(probeHome);
+  }
+}
+
+function shimCandidates(deps: ResolveCodexRuntimeDeps): string[] {
+  const configDir = deps.configDir ?? getConfigDir();
+  const read = deps.readFileSync ?? ((path, encoding) => readFileSync(path, encoding));
+  const platform = deps.platform ?? process.platform;
+  try {
+    const state = JSON.parse(read(join(configDir, "codex-shim.json"), "utf8")) as {
+      schema?: unknown;
+      mode?: unknown;
+      wrapperPath?: unknown;
+      originalPath?: unknown;
+      backupPath?: unknown;
+      wrappers?: Array<{ wrapperPath?: unknown; originalPath?: unknown; backupPath?: unknown }>;
+    };
+    const overlay = decodeOverlayState(state, configDir);
+    if ((state.schema !== undefined || state.mode !== undefined) && !overlay) return [];
+    const files = Array.isArray(state.wrappers) && state.wrappers.length > 0 ? state.wrappers : [state];
+    const out: string[] = overlay && isSpawnableCodexCandidate(overlay.launcherPath, platform)
+      ? [overlay.launcherPath] : [];
+    for (const file of files) {
+      for (const value of [file.backupPath, file.originalPath, file.wrapperPath]) {
+        if (typeof value !== "string" || value.length === 0) continue;
+        if (!isSpawnableCodexCandidate(value, platform)) continue;
+        out.push(value);
+      }
+    }
+    return [...new Set(out)];
+  } catch {
+    return [];
+  }
+}
+
+function pathCandidates(deps: ResolveCodexRuntimeDeps): string[] {
+  const env = deps.env ?? process.env;
+  const platform = deps.platform ?? process.platform;
+  const out: string[] = [];
+  for (const dir of (env.PATH ?? "").split(delimiter).filter(Boolean)) {
+    if (platform === "win32") {
+      out.push(join(dir, "codex.exe"), join(dir, "codex.cmd"));
+    } else {
+      out.push(join(dir, "codex"));
+    }
+  }
+  return [...new Set(out)];
+}
+
+/**
+ * Bundle-identity eligibility only. This runs inside the exec-free precheck and
+ * inside deferred/passive enumeration, so it must never spawn: signature and
+ * ownership trust is enforced at the execution boundary (exec-boundary.ts)
+ * every time the selected command is actually run, not once at selection.
+ */
+function macCodexAppIdentityMatches(command: string, deps: ResolveCodexRuntimeDeps): boolean {
+  const bundle = macCodexAppBundleFor(command, deps);
+  if (!bundle) return true;
+  try {
+    return (deps.readBundleIdentifier ?? readBoundedBundleIdentifier)(`${bundle}/Contents/Info.plist`) === "com.openai.codex";
+  } catch { return false; }
+}
+
+/** XML plist subset only: no external entity expansion, subprocess, or unbounded read. */
+function readBoundedBundleIdentifier(path: string): string | null {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    const st = fstatSync(fd);
+    const limit = 64 * 1024;
+    if (!st.isFile() || st.size > limit) return null;
+    const bytes = Buffer.alloc(limit + 1);
+    let size = 0;
+    while (size < bytes.length) {
+      const count = readSync(fd, bytes, size, bytes.length - size, null);
+      if (!count) break;
+      size += count;
+    }
+    if (size > limit) return null;
+    // XML 1.0 Char: tab, LF, CR, U+0020-D7FF, U+E000-FFFD, U+10000-10FFFF (no surrogates after fatal decoding).
+    const xmlChar = (code: number): boolean => code === 9 || code === 10 || code === 13
+      || (code >= 0x20 && code <= 0xd7ff) || (code >= 0xe000 && code <= 0xfffd) || (code >= 0x10000 && code <= 0x10ffff);
+    const allXmlChars = (text: string): boolean => [...text].every(char => xmlChar(char.codePointAt(0)!));
+    const decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, size));
+    // Every character is checked before anything is stripped, the prolog included.
+    if (!allXmlChars(decoded)) return null;
+    // Only a well-formed UTF-8 declaration and Apple's DOCTYPE are accepted, anchored in the prolog, in that order.
+    const declaration = /^<\?xml\s+version=(["'])1\.[0-9]\1(?:\s+encoding=(["'])utf-8\2)?(?:\s+standalone=(["'])(?:yes|no)\3)?\s*\?>/i;
+    if (decoded.startsWith("<?") && !declaration.test(decoded)) return null;
+    const xml = decoded
+      .replace(declaration, "")
+      .replace(/^\s*<!DOCTYPE plist PUBLIC "-\/\/Apple\/\/DTD PLIST 1\.0\/\/EN" "http:\/\/www\.apple\.com\/DTDs\/PropertyList-1\.0\.dtd">/, "");
+    type Node = { name: string; text: string; children: Node[] };
+    const root: Node = { name: "root", text: "", children: [] };
+    const stack = [root];
+    const tokens = xml.match(/<!--[\s\S]*?-->|<[^>]*>|[^<]+/g) ?? [];
+    if (tokens.join("") !== xml) return null;
+    for (const token of tokens) {
+      if (token.startsWith("<!--")) {
+        // A comment may not contain "--" or end in "-" (XML 1.0 §2.5).
+        if (/--|-$/.test(token.slice(4, -3))) return null;
+        continue;
+      }
+      const parent = stack[stack.length - 1]!;
+      if (!token.startsWith("<")) {
+        if (token.includes("]]>")) return null;
+        parent.text += token;
+        continue;
+      }
+      const close = /^<\/(\w+)\s*>$/.exec(token);
+      if (close) {
+        if (stack.length === 1 || parent.name !== close[1]) return null;
+        stack.pop();
+        continue;
+      }
+      const open = /^<(plist|dict|array|key|string|integer|real|date|data|true|false)(?:\s+version="1\.0")?\s*(\/?)>$/.exec(token);
+      if (!open || (token.includes("version=") && open[1] !== "plist")) return null;
+      const node: Node = { name: open[1]!, text: "", children: [] };
+      parent.children.push(node);
+      if (!open[2]) stack.push(node);
+    }
+    if (stack.length !== 1 || root.text.trim() || root.children.length !== 1) return null;
+    const plist = root.children[0]!;
+    if (plist.name !== "plist" || plist.text.trim() || plist.children.length !== 1) return null;
+    const dict = plist.children[0]!;
+    if (dict.name !== "dict" || dict.text.trim() || dict.children.length % 2) return null;
+    const decode = (text: string): string => text.replace(/&([^;]*);|&/g, (_match, entity: string | undefined) => {
+      const named: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+      if (entity && Object.hasOwn(named, entity)) return named[entity]!;
+      if (!entity || !/^#(?:[0-9]+|x[0-9a-fA-F]+)$/.test(entity)) throw new Error("invalid XML entity");
+      const value = entity.startsWith("#x") ? parseInt(entity.slice(2), 16) : Number(entity.slice(1));
+      if (!xmlChar(value)) throw new Error("invalid XML character");
+      return String.fromCodePoint(value);
+    });
+    // The identity only counts inside a document that is valid as a whole: every node, entity and
+    // literal character is checked, not just the CFBundleIdentifier pair.
+    const leafFormats: Record<string, RegExp> = {
+      integer: /^\s*[+-]?(?:\d+|0x[0-9a-fA-F]+)\s*$/,
+      real: /^\s*(?:[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|[+-]?(?:nan|inf(?:inity)?))\s*$/i,
+      date: /^\s*\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\s*$/,
+      data: /^[A-Za-z0-9+/=\s]*$/,
+    };
+    const validNode = (node: Node, inDict: "key" | "value" | null): boolean => {
+      if (!allXmlChars(node.text)) return false;
+      if (inDict === "key" && node.name !== "key") return false;
+      if (inDict !== "key" && node.name === "key") return false;
+      switch (node.name) {
+        case "dict":
+          return !node.text.trim() && node.children.length % 2 === 0
+            && node.children.every((child, index) => validNode(child, index % 2 === 0 ? "key" : "value"));
+        case "array":
+          return !node.text.trim() && node.children.every(child => validNode(child, null));
+        case "key": case "string":
+          decode(node.text);
+          return node.children.length === 0;
+        case "true": case "false":
+          return node.children.length === 0 && !node.text.trim();
+        case "integer": case "real": case "date": case "data":
+          return node.children.length === 0 && leafFormats[node.name]!.test(decode(node.text));
+        default:
+          return false;
+      }
+    };
+    if (!validNode(dict, null)) return null;
+    let identifier: string | null = null;
+    let keys = 0;
+    for (let i = 0; i < dict.children.length; i += 2) {
+      const key = dict.children[i]!, value = dict.children[i + 1]!;
+      if (key.name !== "key" || key.children.length) return null;
+      if (decode(key.text) !== "CFBundleIdentifier") continue;
+      keys++;
+      if (value.name !== "string" || value.children.length) return null;
+      identifier = decode(value.text);
+    }
+    return keys === 1 ? identifier : null;
+  } catch { return null; }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
+/**
+ * Codex installs that PATH does not necessarily expose.
+ *
+ * The Windows Codex App writes codex.exe under
+ * LOCALAPPDATA/OpenAI/Codex/bin/<changing-version>/, which never appears on
+ * the service process PATH. The prompt probe used to hardcode four POSIX
+ * paths and miss that layout, then report an absent candidate (issue 4458).
+ * POSIX keeps those four paths so an install that resolved before this source
+ * existed still resolves.
+ */
+function installedCodexCandidates(deps: ResolveCodexRuntimeDeps, includePath = true): string[] {
+  const platform = deps.platform ?? process.platform;
+  const env = deps.env ?? process.env;
+  const readDir = deps.readdirSync ?? ((path: string) => readdirSync(path));
+  const stat = deps.statSync ?? ((path: string) => statSync(path));
+  /** Version directories directly under root, newest first; unreadable roots yield nothing. */
+  const versionDirectories = (root: string): string[] => {
+    try {
+      const dirs: Array<{ name: string; directory: string; mtimeMs: number }> = [];
+      for (const name of readDir(root)) {
+        const directory = join(root, name);
+        try {
+          const st = stat(directory);
+          if (!st.isDirectory()) continue;
+          dirs.push({ name, directory, mtimeMs: st.mtimeMs });
+        } catch {
+          continue;
+        }
+      }
+      dirs.sort((a, b) => b.mtimeMs - a.mtimeMs || a.name.localeCompare(b.name));
+      return dirs.map(entry => entry.directory);
+    } catch {
+      return [];
+    }
+  };
+  if (platform === "win32") {
+    const localAppData = windowsInstallRoot(env, "LOCALAPPDATA")?.trim();
+    return [...new Set([...(localAppData ? versionDirectories(join(localAppData, "OpenAI", "Codex", "bin"))
+      .map(directory => join(directory, "codex.exe")) : []), ...nativeCodexInstallCandidates(deps, includePath)])];
+  }
+  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
+  const posix = [
+    join(home, ".codex", "packages", "standalone", "current", "bin", "codex"),
+    join(home, ".local", "bin", "codex"),
+    "/usr/local/bin/codex",
+    "/opt/homebrew/bin/codex",
+  ];
+  posix.push(...nativeCodexInstallCandidates(deps, includePath).filter(path => !posix.includes(path)));
+  if (platform === "darwin") {
+    const exists = deps.existsSync ?? existsSync;
+    return [...posix, ...macCodexAppCommands(deps).filter(command => exists(command) && macCodexAppIdentityMatches(command, deps))];
+  }
+  if (platform !== "linux") return posix;
+  // Windows Codex Desktop in WSL app-server mode ships its Linux binary under the
+  // effective Codex home as bin/wsl/<version-hash>/codex, and a Desktop update replaces
+  // that hash directory. The service PATH usually has no codex (issue 5635), so these
+  // rank after PATH and the ordinary locations and are re-enumerated on every resolve
+  // rather than trusted from a remembered hash.
+  let codexHome: string;
+  try {
+    codexHome = resolveCodexHomeDir({ env });
+  } catch {
+    return posix;
+  }
+  const desktopWsl = versionDirectories(join(codexHome, "bin", "wsl"))
+    .map(directory => join(directory, "codex"));
+  return [...posix, ...desktopWsl];
+}
 
 interface RankedCandidate {
   command: string;
   source: CodexRuntimeSource;
 }
 
-export function sameRuntimeCommand(a: string, b: string): boolean {
+function sameRuntimeCommand(a: string, b: string): boolean {
   return a.trim().toLowerCase() === b.trim().toLowerCase();
+}
+
+/**
+ * Rungs OpenCodex no longer lets the observed-runtime intersection remove, so a persisted
+ * diagnostic naming only these describes a policy that is gone rather than a live restriction.
+ * This is the single copy of the exemption: `catalog/effort.ts` imports it for the clamp
+ * predicate, and a leftover file written before the exemption must not keep warning about
+ * rungs the next sync will stop removing.
+ */
+export const UNCLAMPABLE_REASONING_EFFORTS: ReadonlySet<string> = new Set(["max", "ultra"]);
+
+/** Removals that still describe a real restriction, ignoring rungs nothing clamps any more. */
+export function liveRemovedEfforts(
+  diagnostic: EffortClampDiagnostic | null | undefined,
+): readonly string[] {
+  if (!diagnostic) return [];
+  return diagnostic.removedEfforts.filter(effort => !UNCLAMPABLE_REASONING_EFFORTS.has(effort));
+}
+
+/**
+ * True when a persisted clamp diagnostic still applies to the currently selected runtime.
+ *
+ * Two ways a stored diagnostic stops describing reality:
+ *
+ * 1. Every rung it names is one nothing clamps any more, so the file is inert until the next
+ *    sync unlinks it.
+ * 2. The binary at that path was upgraded in place. Windows updates Codex without moving the
+ *    executable, so path equality alone kept a 0.135.0 observation "current" for a 0.154.0
+ *    runtime whose own bundled catalog carried the rungs the diagnostic claimed were missing.
+ *    A known version mismatch therefore wins over a path match; an unknown version on either
+ *    side stays conservative, because absence of a version is not evidence of an upgrade.
+ */
+export function effortClampAppliesToRuntime(
+  diagnostic: EffortClampDiagnostic | null | undefined,
+  runtime: Pick<ResolvedCodexRuntime, "command" | "version">,
+): boolean {
+  if (!diagnostic || liveRemovedEfforts(diagnostic).length === 0) return false;
+  if (sameRuntimeCommand(diagnostic.runtimePath, runtime.command)) {
+    if (diagnostic.runtimeVersion && runtime.version) {
+      return diagnostic.runtimeVersion === runtime.version;
+    }
+    return true;
+  }
+  return Boolean(
+    diagnostic.runtimeVersion
+    && runtime.version
+    && diagnostic.runtimeVersion === runtime.version,
+  );
 }
 
 const RESOLVE_CACHE_MS = 15_000;

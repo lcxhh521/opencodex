@@ -164,7 +164,7 @@ export function sweepExpiredGcpAdcTokens(now = Date.now()): number {
 }
 
 export function reconcileGcpAdcTokens(context: GenerationContext): number {
-  if (generationAlreadyReconciled(lastReconciledGeneration, context.generation)) return 0;
+  if (generationAlreadyReconciled(context.generation, lastReconciledGeneration)) return 0;
   // The periodic sweep registration has no request context, so no marker is active here: markers
   // travel per-request via getVertexAccessToken(options.markerAccount), and a marker-token cache
   // entry whose account no longer resolves is simply pruned by this sweep when it expires.
@@ -489,7 +489,7 @@ export async function getVertexAccessTokenWithAuthority(options?: { signal?: Abo
         throw new Error("Google OAuth token response has no access_token");
       }
       const expiresAtMs = Date.now() + Math.max(0, token.expires_in * 1000);
-      if (generationWriterMayCommit(lastReconciledGeneration, writerGeneration, liveSources.has(source))) {
+      if (generationWriterMayCommit(writerGeneration, lastReconciledGeneration, () => liveSources.has(source))) {
         tokenCache.set(source, { token: token.access_token, expiresAtMs, generation: expected.generation });
         sweepExpiredOnWrite(Date.now());
       }

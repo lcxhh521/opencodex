@@ -274,10 +274,37 @@ not establish that a provider missed its cache.
 Captured material may include private messages and tool output. Redaction covers known
 patterns only. Disk persistence stores compressed, unencrypted files under
 `OPENCODEX_HOME/session-inspector/sessions`. Turning off capture stops new recordings.
-Use the delete or clear controls to remove previous captures. If the newest request and its
-response exceed the disk limit even after compression, they stay in memory only.
+If the newest request and its response exceed the disk limit even after compression, they stay
+in memory only.
+
+Delete a single session to remove its capture. **Clear all** also removes saved captures
+that the dashboard could not load. It keeps your settings and leaves files outside the
+snapshot naming rules, such as `session.backup.json.gz`, untouched. A file named
+`backup.json.gz` still counts as a snapshot. If one file cannot be removed, Clear continues
+with the others and reports the error. In-memory captures are cleared even if the folder is
+unavailable. The error stays visible during refresh. Once storage is available, retry **Clear all**.
+Retry before restarting the proxy, since it can load files left on disk at startup.
+
+On Linux, Clear needs read access to the open directory through `/proc/self/fd`. If that
+access is unavailable, restore it or use a supported environment with the same data folder
+before retrying. Clear will not delete files by an unchecked path.
+
+On Windows ARM64, the native proxy clears memory but cannot remove saved snapshots. Stop the
+proxy before inspecting `session-inspector/sessions` in the OpenCodex data folder. The Windows
+x64 build can clear ordinary snapshot files there. When native file attributes are available,
+the dashboard excludes reparse points from loading, storage totals and removal. ARM64 may
+list some of those files as regular captures. Check the folder for remaining captures before
+restarting ARM64, even after a successful x64 Clear. Leave redirected targets untouched.
+
+On older proxies, **Clear all** only clears loaded sessions and requires at least one loaded session.
 
 ### Filtering request logs
+
+For Codex requests, the reasoning column labels the client's initial `disabled` effort as
+**Persistent**. Hover over the label to see the recorded value. A later change appears as a
+separate step, such as **Persistent → high**. This identifies the requested mode and does
+not confirm how the provider ran the request. An outbound `disabled` value alone can also
+come from a provider mapping.
 
 In **Logs**, open a Codex login request and check **Basic information → Daybreak Blue request** alongside the served model. A saved chat preference does not prove that the client requested Blue on this turn. The row explains whether the incoming request omitted Blue, selected Standard, lacked a confirmed eligible account, stopped before dispatch, or lost the selection before transmission. After a Blue send, only the response can confirm Blue, report standard, omit confirmation, or report conflicting values. HTTP 200 alone and older records without this field cannot establish which program ran.
 
@@ -468,7 +495,7 @@ In **Connect → API Keys**, every row of the key table has its own delete butto
 
 ### Applying a Codex CLI update from the dashboard
 
-**Codex → Codex CLI** checks and updates the Codex CLI installation OpenCodex uses, separately from OpenCodex's own updates; it never touches the Codex desktop app. **Check for update** is read-only: it shows who installed the CLI, whether OpenCodex manages it, the installed and available versions, running Codex sessions, and why an update is refused (for example a version-manager install, an active session, or already current). An update is offered only for an applicable plan, and **Update Codex CLI** stays disabled until you tick the confirmation that only this installation changes. The dashboard applies exactly the plan on screen, then follows the job to its result (updated, not updated, refused, or unclear). An unclear result is never retried or rolled back; check the installation yourself. Running **Check for update** again discards the previous plan and confirmation. A dashboard connected to a Remote Hub shows a notice instead, because the update must run on the computer that owns the installation.
+**Codex → Codex CLI** checks and updates the Codex CLI installation OpenCodex uses, separately from OpenCodex's own updates; it never touches the Codex desktop app. **Check for update** is read-only: it shows who installed the CLI, whether OpenCodex manages it, the installed and available versions, running Codex sessions, and why an update is refused (for example a version-manager install, an active session, or already current). An update is offered only for an applicable plan, and **Update Codex CLI** stays disabled until you tick the confirmation that only this installation changes. The dashboard applies exactly the plan on screen, then follows the job to its result (updated, not updated, refused, or unclear). An unclear result is never retried or rolled back, and a process of that update may still be running. Once it has ended, run the updated `codex` with `--version` to see which version is installed. If a later update or a Codex setting is refused because an update left something behind, `ocx doctor` names it, says whether a process may still be running, and gives the steps to clear it. Running **Check for update** again discards the previous plan and confirmation. A dashboard connected to a Remote Hub shows a notice instead, because the update must run on the computer that owns the installation.
 
 The apply route requires a current explicitly paired browser session on trusted loopback ingress, matching Origin and CSRF headers, and `confirmed: true`. Automatic local sign-in, a remembered admin session, an admin token or Tailscale sign-in alone cannot authorize this action; when apply is refused for that reason the tab shows the local pairing form and the equivalent `ocx system codex-cli-update apply` command.
 
@@ -586,6 +613,8 @@ estimate, alongside the effective account's raw quota and the next capacity reco
 visible fields, incomplete-coverage meaning, and routing boundary.
 
 ## Starring is yours to decide, not an agent's
+
+On headless Linux without a session bus, the star check does not launch a new D-Bus session. If `gh` needs a desktop keyring to authenticate, the button can appear signed out; use an existing session bus or open the repository in a browser.
 
 The sidebar's star button — and the one-time question `ocx start` asks in an interactive
 terminal — goes through **your own `gh` login**. opencodex holds no GitHub token, and the

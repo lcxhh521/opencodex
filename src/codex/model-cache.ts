@@ -5,7 +5,8 @@
  * model list" resolver): live fetch when the cache is stale, serve the cache while it is fresh,
  * and fall back to the last-known-good list when a live fetch fails. opencodex's proxy is a single
  * long-running process and the on-disk Codex catalog already persists the last sync across
- * restarts, so an in-memory cache is sufficient here (no SQLite layer needed).
+ * restarts, so an in-memory cache is sufficient here (no SQLite layer needed). The one thing the
+ * catalog cannot give back is a native id that contains a slash; live-model-ids.ts keeps those.
  */
 import type { CatalogModel } from "./catalog";
 import type { GenerationContext } from "../lib/state-store-sweeper";
@@ -386,7 +387,7 @@ export function reconcileModelCacheProviders(
   validProviders: ReadonlySet<string>,
   generation = lastReconciledGeneration + 1,
 ): number {
-  if (generationAlreadyReconciled(lastReconciledGeneration, generation)) return 0;
+  if (generationAlreadyReconciled(generation, lastReconciledGeneration)) return 0;
   const removedProviders = new Set<string>();
   const trackedProviders = new Set([
     ...providerCacheGenerations.keys(),
