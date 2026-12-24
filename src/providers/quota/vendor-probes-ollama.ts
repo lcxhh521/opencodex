@@ -22,7 +22,7 @@ import { resolveProviderApiKey } from "../key-store";
 const OLLAMA_CLOUD_BASE_URL = "https://ollama.com";
 const OLLAMA_CLOUD_USAGE_URL = `${OLLAMA_CLOUD_BASE_URL}/api/usage`;
 const OLLAMA_CLOUD_BALANCE_URL = `${OLLAMA_CLOUD_BASE_URL}/api/balance`;
-import { isCanonicalOllamaCloudBaseUrl, quotaFetch } from './vendor-probes-key';
+import { isCanonicalOllamaCloudBaseUrl, quotaFetch } from './vendor-probes-shared';
 
 function parseOllamaUsedPercent(row: Record<string, unknown>): number | undefined {
   if (row.remaining_percent !== undefined) {

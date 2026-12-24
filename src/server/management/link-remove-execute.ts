@@ -15,7 +15,7 @@ import { sshFailureHint, sshRunnerErrorHint } from "../../link/ssh-runner";
 import { withConfigMutationLockSync } from "../../config/mutation-lock";
 import type { ManagementContext } from "./context";
 import { cleanupRecorded, type RevokeJournal } from "./link-operation";
-import { removalMode } from "./link-remove-reserved";
+import { removalMode } from "./link-remove-mode";
 
 // What each link-bound refusal means and what to do; fixed text, never the Child's own output.
 const BOUND_REFUSAL_MESSAGES: Record<string, string> = Object.assign(Object.create(null) as Record<string, string>, {

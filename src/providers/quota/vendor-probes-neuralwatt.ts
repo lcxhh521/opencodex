@@ -8,7 +8,7 @@ import { TERMINAL_QUOTA_FAILURE, report, type ProviderQuotaProbeResult } from ".
 import type { ProviderQuota } from "../quota-types";
 import type { OcxProviderConfig } from "../../types";
 import { resolveProviderApiKey } from "../key-store";
-import { quotaFetch, NEURALWATT_BASE_URL, isCanonicalNeuralwattBaseUrl } from "./vendor-probes-key";
+import { quotaFetch, NEURALWATT_BASE_URL, isCanonicalNeuralwattBaseUrl } from "./vendor-probes-shared";
 
 /**
  * Neuralwatt `GET /v1/quota` — subscription kWh usage (primary window) and

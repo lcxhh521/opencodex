@@ -7,7 +7,7 @@ import { REQUEST_TIMEOUT_MS, asRecord, normalizePercent, readQuotaJson, toFinite
 import { TERMINAL_QUOTA_FAILURE, report, type ProviderQuotaProbeResult } from "./report-cache";
 import type { OcxProviderConfig } from "../../types";
 import { resolveProviderApiKey } from "../key-store";
-import { VENICE_BASE_URL, isCanonicalVeniceBaseUrl, quotaFetch } from "./vendor-probes-key";
+import { VENICE_BASE_URL, isCanonicalVeniceBaseUrl, quotaFetch } from "./vendor-probes-shared";
 
 /**
  * Venice `GET /api/v1/billing/balance` — DIEM (native credits) or USD balance.

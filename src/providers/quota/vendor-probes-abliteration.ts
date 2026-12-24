@@ -8,7 +8,7 @@ import { AUTHORITATIVE_EMPTY_QUOTA, TERMINAL_QUOTA_FAILURE, keyReport, type Prov
 import type { ProviderQuota } from "../quota-types";
 import type { OcxProviderConfig } from "../../types";
 import { resolveProviderApiKey } from "../key-store";
-import { quotaFetch } from "./vendor-probes-key";
+import { quotaFetch } from "./vendor-probes-shared";
 import { normalizedBaseUrl } from "./canonical-code-base-url";
 
 export const ABLITERATION_BASE_URL = "https://api.abliteration.ai";

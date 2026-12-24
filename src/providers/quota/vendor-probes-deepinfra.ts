@@ -7,7 +7,7 @@ import { REQUEST_TIMEOUT_MS, asRecord, normalizePercent, readQuotaJson, toFinite
 import { TERMINAL_QUOTA_FAILURE, report, type ProviderQuotaProbeResult } from "./report-cache";
 import type { OcxProviderConfig } from "../../types";
 import { resolveProviderApiKey } from "../key-store";
-import { quotaFetch, DEEPINFRA_BASE_URL, isCanonicalDeepInfraBaseUrl } from "./vendor-probes-key";
+import { quotaFetch, DEEPINFRA_BASE_URL, isCanonicalDeepInfraBaseUrl } from "./vendor-probes-shared";
 
 /**
  * DeepInfra `GET /payment/checklist?compute_owed=true` — prepaid balance,

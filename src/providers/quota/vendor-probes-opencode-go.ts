@@ -8,7 +8,7 @@ import { TERMINAL_QUOTA_FAILURE, keyReport, type ProviderQuotaProbeResult } from
 import type { ProviderQuota } from "../quota-types";
 import type { OcxProviderConfig } from "../../types";
 import { resolveProviderApiKey } from "../key-store";
-import { quotaFetch, OPENCODE_GO_USAGE_URL, isCanonicalOpenCodeGoBaseUrl } from "./vendor-probes-key";
+import { quotaFetch, OPENCODE_GO_USAGE_URL, isCanonicalOpenCodeGoBaseUrl } from "./vendor-probes-shared";
 
 function parseOpenCodeGoUsageWindow(value: unknown): { percent: number; resetAt?: number } | null {
   const row = asRecord(value);

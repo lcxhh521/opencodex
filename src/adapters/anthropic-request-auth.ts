@@ -8,7 +8,7 @@ import type { OcxParsedRequest, OcxProviderConfig } from "../types";
 import { ANTHROPIC_OAUTH_BETA } from "../oauth/anthropic";
 import { CLAUDE_CODE_HEADERS, claudeCodeSessionId } from "./client-fingerprint";
 import { CLAUDE_CLI_SDK_PACKAGE_VERSION, CLAUDE_CLI_USER_AGENT } from "../providers/claude-cli-identity";
-import { anthropicMessagesUrl } from "./anthropic-wire";
+import { anthropicMessagesUrl } from "./anthropic-wire-shape";
 
 function anthropicKeyUsesBearer(provider: OcxProviderConfig): boolean {
   return provider.apiKeyTransport === "bearer";

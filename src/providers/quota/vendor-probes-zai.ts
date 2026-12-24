@@ -8,7 +8,7 @@ import { keyReport, report, AUTHORITATIVE_EMPTY_QUOTA, TERMINAL_QUOTA_FAILURE, t
 import type { ProviderQuota } from "../quota-types";
 import type { OcxProviderConfig } from "../../types";
 import { resolveProviderApiKey } from "../key-store";
-import { ZAI_CN_BASE_URL, isCanonicalZaiBaseUrl, quotaFetch, zaiQuotaMonitorHost } from "./vendor-probes-key";
+import { ZAI_CN_BASE_URL, isCanonicalZaiBaseUrl, quotaFetch, zaiQuotaMonitorHost } from "./vendor-probes-shared";
 
 /**
  * Z.AI GLM Coding Plan `GET /api/monitor/usage/quota/limit` — the coding-plan

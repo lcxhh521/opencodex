@@ -8,7 +8,7 @@ import { TERMINAL_QUOTA_FAILURE, keyReport, report, type ProviderQuotaProbeResul
 import type { ProviderQuota } from "../quota-types";
 import type { OcxProviderConfig } from "../../types";
 import { resolveProviderApiKey } from "../key-store";
-import { quotaFetch, OPENROUTER_BASE_URL, isCanonicalOpenRouterBaseUrl } from "./vendor-probes-key";
+import { quotaFetch, OPENROUTER_BASE_URL, isCanonicalOpenRouterBaseUrl } from "./vendor-probes-shared";
 
 /**
  * OpenRouter `GET /api/v1/key` — the key's own credit balance and optional

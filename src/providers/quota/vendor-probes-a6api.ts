@@ -8,7 +8,7 @@ import { TERMINAL_QUOTA_FAILURE, keyReport, type ProviderQuotaProbeResult } from
 import type { ProviderQuota } from "../quota-types";
 import type { OcxProviderConfig } from "../../types";
 import { resolveProviderApiKey } from "../key-store";
-import { quotaFetch, A6API_BASE_URL, isCanonicalA6apiBaseUrl } from "./vendor-probes-key";
+import { quotaFetch, A6API_BASE_URL, isCanonicalA6apiBaseUrl } from "./vendor-probes-shared";
 
 function a6apiPayload(value: unknown): Record<string, unknown> | null {
   const body = asRecord(value);

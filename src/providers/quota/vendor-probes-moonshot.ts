@@ -12,7 +12,7 @@ import { TERMINAL_QUOTA_FAILURE, report, type ProviderQuotaProbeResult } from ".
 import type { OcxProviderConfig } from "../../types";
 import { resolveProviderApiKey } from "../key-store";
 import { normalizedBaseUrl } from "./canonical-code-base-url";
-import { MOONSHOT_BASE_URL, isCanonicalMoonshotBaseUrl, quotaFetch } from "./vendor-probes-key";
+import { MOONSHOT_BASE_URL, isCanonicalMoonshotBaseUrl, quotaFetch } from "./vendor-probes-shared";
 
 export async function fetchMoonshotQuota(provider: string, config: OcxProviderConfig): Promise<ProviderQuotaProbeResult> {
   if (!isCanonicalMoonshotBaseUrl(config.baseUrl)) return null;

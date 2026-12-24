@@ -8,7 +8,7 @@ import { TERMINAL_QUOTA_FAILURE, keyReport, type ProviderQuotaProbeResult } from
 import { markDisplayOnlyQuota, type ProviderQuota } from "../quota-types";
 import type { OcxProviderConfig } from "../../types";
 import { resolveProviderApiKey } from "../key-store";
-import { quotaFetch, MISTRAL_BASE_URL, isCanonicalMistralBaseUrl } from "./vendor-probes-key";
+import { quotaFetch, MISTRAL_BASE_URL, isCanonicalMistralBaseUrl } from "./vendor-probes-shared";
 
 const MISTRAL_PLAN_NAMES = new Set(["FREE", "INDIVIDUAL", "EDU", "TEAM"]);
 const MISTRAL_BUDGETS = [["api_budget", "API budget"], ["vibe_budget", "Vibe budget"]] as const;

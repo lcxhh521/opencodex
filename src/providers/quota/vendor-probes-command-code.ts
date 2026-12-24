@@ -17,7 +17,7 @@ import {
   COMMAND_CODE_WHOAMI_URL,
   commandCodeClientHeaders,
 } from "../command-code-client";
-import { quotaFetch, quotaResetAt } from "./vendor-probes-key";
+import { quotaFetch, quotaResetAt } from "./vendor-probes-shared";
 
 /**
  * Command Code rolling window: `{ cap, used, resetAt }` off /v1/billing/credits,

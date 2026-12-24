@@ -31,7 +31,7 @@ import {
 import { recordGenerationEvent } from "./request-log-generation-window";
 import { bindInferenceProviderLog } from "./request-log-inference-provider";
 import type { RequestLogContext } from "./request-log";
-import { recordKeyWireAttemptUsage } from "./request-log";
+import { recordKeyWireAttemptUsage } from "./request-log-key-wire";
 
 export function recordFirstOutput(
   logCtx: RequestLogContext,

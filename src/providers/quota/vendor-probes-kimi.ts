@@ -10,7 +10,7 @@ import type { OcxProviderConfig } from "../../types";
 import { resolveProviderApiKey } from "../key-store";
 import { getTokenForAccountQuotaProbe } from "./account-cache";
 import { KIMI_CODE_BASE_URL, normalizedBaseUrl } from "./canonical-code-base-url";
-import { quotaFetch, quotaResetAt } from "./vendor-probes-key";
+import { quotaFetch, quotaResetAt } from "./vendor-probes-shared";
 
 /**
  * Kimi's regional (kimi.ai) Coding API. Its `/usages` answers a Coding Plan API key the same way

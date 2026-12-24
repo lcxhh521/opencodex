@@ -1044,31 +1044,8 @@ export {
   type AffinityModelLane,
 } from "./request-log-affinity";
 
-// Attempt identity can change in place while a combo parent retains an older context copy.
-// These objects own their usage even after a rotation to an unknown key identity.
-const keyUsageOwners = new WeakSet<PersistedUsageAttempt>();
-const keyWireUsageBaselines = new WeakMap<PersistedUsageAttempt, OcxUsage | undefined>();
-
-function cloneKeyUsage(usage: OcxUsage | undefined): OcxUsage | undefined {
-  return usage ? { ...usage } : undefined;
-}
-
-/** Replace this physical send's wire snapshot against the pre-send baseline; repeats do not sum. */
-export function recordKeyWireAttemptUsage(logCtx: RequestLogContext, usage: OcxUsage | undefined): boolean {
-  if (!usage) return false;
-  const attempt = logCtx.activeAttempt;
-  if (!attempt || sealedCredentialRefusals.has(attempt) || !keyUsageOwners.has(attempt) || !keyWireUsageBaselines.has(attempt)) return false;
-  const baseline = keyWireUsageBaselines.get(attempt);
-  const current = { ...usage };
-  attempt.usage = baseline
-    ? aggregateAttemptUsage([
-      { ...attempt, usage: baseline, usageStatus: baseline.estimated ? "estimated" : "reported" },
-      { ...attempt, usage: current, usageStatus: current.estimated ? "estimated" : "reported" },
-    ]).usage
-    : current;
-  logCtx.usage = attempt.usage;
-  return true;
-}
+export { recordKeyWireAttemptUsage } from "./request-log-key-wire";
+import { markKeyUsageOwner, ownsKeyWireUsage, rememberKeyWireBaseline } from "./request-log-key-wire";
 
 type FinalRequestLogMetaArg = Pick<RequestLogEntry, "terminalStatus" | "closeReason">;
 const finalRequestLogInterceptors = new WeakMap<RequestLogContext, (status: number, meta?: FinalRequestLogMetaArg) => void>();
@@ -1146,7 +1123,7 @@ function writeFinalRequestLog(
       logCtx.activeAttempt,
       attemptStatus ?? effectiveStatus,
       Date.now() - (logCtx.activeAttemptStartedAt ?? start),
-      keyUsageOwners.has(logCtx.activeAttempt)
+      ownsKeyWireUsage(logCtx.activeAttempt)
         ? logCtx.activeAttempt.usage
         : logCtx.usage,
     );
@@ -1479,7 +1456,7 @@ export function noteProviderAttemptSend(
   const previous = attempt?.accountLogLabel;
   stampApiKeyAccountLabel(logCtx, providerName, provider);
   const next = logCtx.accountLogLabel;
-  if (attempt && usesApiKeyAccount(provider)) keyUsageOwners.add(attempt);
+  if (attempt && usesApiKeyAccount(provider)) markKeyUsageOwner(attempt);
   const recoveryStatus = credentialRecoveryStatus(recovery);
   if (attempt && attempt.sendCount > 0 && (sealedCredentialRefusals.has(attempt) || recoveryStatus !== undefined
     || attemptAccountChanged(previous, next, attempt.provider, logCtx.provider)
@@ -1523,9 +1500,7 @@ export function noteProviderAttemptSend(
     recordAttemptCredentialSource(attempt, providerName, provider, attempt.adapter);
   }
   noteAttemptSend(attempt, inputTokenEstimate, recovery);
-  if (attempt && keyUsageOwners.has(attempt)) {
-    keyWireUsageBaselines.set(attempt, cloneKeyUsage(attempt.usage));
-  }
+  if (attempt) rememberKeyWireBaseline(attempt);
 }
 
 /** Capture only the resolved upstream route; inbound auth and today's config cannot label old usage. */

@@ -3,7 +3,7 @@
  *
  * anthropic-wire.ts re-exports the public helpers and still builds the Messages body.
  */
-import { isAnthropicRecord } from "./anthropic-wire";
+import { isAnthropicRecord } from "./anthropic-wire-shape";
 
 function synthesizeToolUseId(): string {
   return `toolu_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;

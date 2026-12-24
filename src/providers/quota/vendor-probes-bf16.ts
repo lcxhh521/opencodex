@@ -8,7 +8,7 @@ import { TERMINAL_QUOTA_FAILURE, keyReport, type ProviderQuotaProbeResult } from
 import { markDisplayOnlyQuota } from "../quota-types";
 import type { OcxProviderConfig } from "../../types";
 import { resolveProviderApiKey } from "../key-store";
-import { quotaFetch, BF16_ME_URL, isCanonicalBf16BaseUrl } from "./vendor-probes-key";
+import { quotaFetch, BF16_ME_URL, isCanonicalBf16BaseUrl } from "./vendor-probes-shared";
 
 /**
  * Parse bf16.ai `GET /v1/me` body: `{ balance: { available_usd }, concurrency?: { in_use, limit } }`.

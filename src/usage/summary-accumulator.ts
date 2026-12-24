@@ -72,7 +72,6 @@ import {
   rangeWindow,
   startOfLocalDay,
 } from "./summary-window";
-export const MAX_USAGE_MODEL_BREAKDOWN_ROWS = 256;
 /** Bumped when accumulator output adds fields cached aggregates cannot reconstruct. */
 export const USAGE_SUMMARY_SHAPE_VERSION = 2;
 
@@ -146,7 +145,9 @@ import {
   ESTIMATED_ACCOUNT_REQUEST_BYTES,
   ESTIMATED_OVERLAP_BYTES,
   ESTIMATED_OVERLAP_MODEL_BYTES,
+  MAX_USAGE_MODEL_BREAKDOWN_ROWS,
 } from "./summary-accumulator-fold";
+export { MAX_USAGE_MODEL_BREAKDOWN_ROWS };
 export { usageAttributions, type UsageAttribution, type UsageAccumulatorMode, type UsageSummaryAccumulator };
 
 export class StreamingUsageSummaryAccumulator implements UsageSummaryAccumulator {

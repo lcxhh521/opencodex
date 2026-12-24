@@ -1436,6 +1436,9 @@ export function anthropicRoutingFor(instance: AnthropicInstanceId): AnthropicRou
   return routing;
 }
 
+import { bindDefaultAnthropicRouting } from "./anthropic-routing-default";
+bindDefaultAnthropicRouting(anthropicRoutingFor);
+
 publishAnthropicAccountHealthRead((instance, accountId, now) => {
   if (!isAnthropicInstanceId(instance)) return null;
   return anthropicRoutingFor(instance).getAnthropicAccountHealthSnapshot(accountId, now);

@@ -7,7 +7,7 @@ import { REQUEST_TIMEOUT_MS, asRecord, readQuotaJson, toFiniteNumber } from "../
 import { TERMINAL_QUOTA_FAILURE, report, type ProviderQuotaProbeResult } from "./report-cache";
 import type { OcxProviderConfig } from "../../types";
 import { resolveProviderApiKey } from "../key-store";
-import { quotaFetch, DEEPSEEK_BASE_URL, isCanonicalDeepSeekBaseUrl } from "./vendor-probes-key";
+import { quotaFetch, DEEPSEEK_BASE_URL, isCanonicalDeepSeekBaseUrl } from "./vendor-probes-shared";
 
 /**
  * DeepSeek `GET /user/balance` — the account's granted + topped-up credit

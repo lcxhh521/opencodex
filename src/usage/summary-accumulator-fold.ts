@@ -16,7 +16,7 @@ import { addEstimatedCost, calculateCacheHitRate, computeEntryCost, spentNothing
 import { type AttemptCostEstimate, type CostEstimate, isMeasuredStatus, tokensPerSecond } from "./cost";
 import type { UsageRange, UsageSurface, UsageSummaryTotals, UsageDay, UsageDayModel, UsageModel, UsageProvider, UsageAccount, UsageSummary, UsageFilterEcho } from "./summary";
 import { customWindowDates, dayCountForAllRange, localDateKey, rangeWindow, startOfLocalDay } from "./summary-window";
-import { MAX_USAGE_MODEL_BREAKDOWN_ROWS } from "./summary-accumulator";
+export const MAX_USAGE_MODEL_BREAKDOWN_ROWS = 256;
 
 export function blankTotals(): UsageSummaryTotals {
   return {

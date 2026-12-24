@@ -11,16 +11,28 @@ import type { OAuthAccessSnapshot } from "./index";
 import type { OAuthAccountSelection } from "./anthropic-routing-score";
 import { resolveAnthropicModelRouteForInstance, type AnthropicRouteDecision } from "./anthropic-model-routes";
 import { configuredAnthropicInstance, type AnthropicInstanceId } from "../providers/anthropic-instance";
-import {
-  anthropicRoutingFor,
-  type AnthropicAccountCooldownError,
-  type AnthropicAccountSelection,
-  type AnthropicCooldownRecoveryClaim,
-  type AnthropicCooldownRecoverySettlement,
-  type AnthropicQuotaWindow,
-  type AnthropicRateLimitHeaders,
-  type AnthropicSelectionRoutingOptions,
+import type {
+  AnthropicAccountCooldownError,
+  AnthropicAccountSelection,
+  AnthropicCooldownRecoveryClaim,
+  AnthropicCooldownRecoverySettlement,
+  AnthropicQuotaWindow,
+  AnthropicRateLimitHeaders,
+  AnthropicRouting,
+  AnthropicSelectionRoutingOptions,
 } from "./anthropic-routing";
+
+let boundDefaultRouting: ((instance: AnthropicInstanceId) => AnthropicRouting) | undefined;
+
+/** Installed by anthropic-routing.ts once the per-instance router exists. */
+export function bindDefaultAnthropicRouting(fn: (instance: AnthropicInstanceId) => AnthropicRouting): void {
+  boundDefaultRouting = fn;
+}
+
+function anthropicRoutingFor(instance: AnthropicInstanceId): AnthropicRouting {
+  if (!boundDefaultRouting) throw new Error("default Anthropic routing is not bound");
+  return boundDefaultRouting(instance);
+}
 
 export function captureAnthropicManualSelectionGeneration(): number {
   return anthropicRoutingFor("anthropic").captureAnthropicManualSelectionGeneration();

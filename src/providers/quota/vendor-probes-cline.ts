@@ -8,7 +8,7 @@ import { TERMINAL_QUOTA_FAILURE, keyReport, report, type ProviderQuotaProbeResul
 import type { ProviderQuota } from "../quota-types";
 import type { OcxProviderConfig } from "../../types";
 import { resolveProviderApiKey } from "../key-store";
-import { quotaFetch, CLINE_BASE_URL, isCanonicalClineBaseUrl } from "./vendor-probes-key";
+import { quotaFetch, CLINE_BASE_URL, isCanonicalClineBaseUrl } from "./vendor-probes-shared";
 
 /**
  * ClinePass `GET /api/v1/users/me/plan/usage-limits` — the subscription's

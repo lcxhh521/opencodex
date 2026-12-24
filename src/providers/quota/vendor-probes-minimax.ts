@@ -9,7 +9,7 @@ import type { ProviderQuota } from "../quota-types";
 import type { OcxProviderConfig } from "../../types";
 import { resolveProviderApiKey } from "../key-store";
 import { normalizedBaseUrl } from "./canonical-code-base-url";
-import { isCanonicalMinimaxBaseUrl, quotaFetch } from "./vendor-probes-key";
+import { isCanonicalMinimaxBaseUrl, quotaFetch } from "./vendor-probes-shared";
 const MINIMAX_REMAINS_PATH = "/v1/api/openplatform/coding_plan/remains";
 
 export async function fetchMinimaxQuota(provider: string, config: OcxProviderConfig): Promise<ProviderQuotaProbeResult> {

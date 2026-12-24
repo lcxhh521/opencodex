@@ -3,14 +3,13 @@
  */
 import { removeReserved } from "./link-remove-execute";
 export { removeReserved };
+import { removalMode } from "./link-remove-mode";
 import { fail, readStoreFor, type LinkRouteState } from "./link-route-state";
 import { type LinkStore } from "../../link/store";
-import { readLinkRetirement, reownLinkRetirement, type LinkRetirement, type LinkRetirementMode } from "../../link/retirement";
+import { readLinkRetirement, reownLinkRetirement, type LinkRetirement } from "../../link/retirement";
 import type { ManagementContext } from "./context";
 import { journalPathFor, journalUnreadable, resumedRevokeJournal, retirementOwner, settleResumedRevoke } from "./link-operation";
 import { findOperation, readOperationsJournal } from "../../link/operations-journal";
-
-export const removalMode = (force: boolean, purge: boolean): LinkRetirementMode => force ? "force" : purge ? "purge" : "disconnect";
 
 /**
  * A fresh removal that meets an interrupted removal's receipt continues it only under the same identity (#8416).

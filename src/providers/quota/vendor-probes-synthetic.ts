@@ -8,7 +8,7 @@ import { TERMINAL_QUOTA_FAILURE, keyReport, type ProviderQuotaProbeResult } from
 import type { ProviderQuota } from "../quota-types";
 import type { OcxProviderConfig } from "../../types";
 import { resolveProviderApiKey } from "../key-store";
-import { quotaFetch, SYNTHETIC_BASE_URL, isCanonicalSyntheticBaseUrl } from "./vendor-probes-key";
+import { quotaFetch, SYNTHETIC_BASE_URL, isCanonicalSyntheticBaseUrl } from "./vendor-probes-shared";
 
 /**
  * Synthetic `GET /v2/quotas` — the known quota lanes (rolling 5-hour,

@@ -246,4 +246,3 @@ export function parsePort(stdout: string): number | null {
   catch { return null; }
 }
 
-export { apply } from "./link-enrollment-apply";
