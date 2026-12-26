@@ -528,6 +528,7 @@ export async function handleStopUnlocked(snapshot: GuardedStopSnapshot | undefin
     if (restore.boundary) stopFailed = settleUnrestoredStopBoundary(restore.boundary, record, teardownNonce ? [teardownNonce, ...recoveredNonces] : recoveredNonces) || stopFailed;
     else {
       record.sharedTeardown = restore.historyDeferred ? "refused" : restore.other ? "failed" : "restored";
+      if (restore.other && restore.failures?.length) record.sharedTeardownFailures = restore.failures;
       if (restore.other) stopFailed = true;
       else if (restore.historyDeferred) historyDeferredNonces = teardownNonce ? [teardownNonce, ...recoveredNonces] : recoveredNonces;
       else if (restore.historyOnly) historyOnlyFailure = true;
