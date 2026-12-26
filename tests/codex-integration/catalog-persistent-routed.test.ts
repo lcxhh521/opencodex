@@ -3,6 +3,7 @@ import { applyProviderConfigHints } from "../../src/codex/catalog/model-hints";
 import { deriveEntry } from "../../src/codex/catalog/derive-entry";
 import { upstreamNativeEntry } from "../../src/codex/catalog/metadata";
 import { clampEntryToCodexSupportedEfforts } from "../../src/codex/catalog/effort";
+import { mapReasoningEffort } from "../../src/reasoning-effort";
 import { macCodexAppBundles } from "../../src/codex/mac-app-bundle";
 import { handleModelRoutes } from "../../src/server/management/model-routes";
 import type { OcxConfig } from "../../src/types";
@@ -25,6 +26,25 @@ test("routed models borrow the shipped Persistent budget", () => {
   }
   clampEntryToCodexSupportedEfforts(thirdParty, new Set(["low", "high"]));
   expect(thirdParty.supported_reasoning_levels?.map(level => level.effort)).not.toContain("persistent");
+});
+
+test("a Grok-shaped ladder advertises Persistent without sending disabled upstream", () => {
+  const provider = {
+    adapter: "openai-chat" as const,
+    modelReasoningEfforts: { "grok-4.7": ["low", "medium", "high", "xhigh"] },
+  };
+  const model = applyProviderConfigHints("xai", provider, { provider: "xai", id: "grok-4.7" });
+  const entry = deriveEntry(upstreamNativeEntry("gpt-6.3-astra"), "xai/grok-4.7", "Grok", 1, model);
+  const efforts = entry.supported_reasoning_levels?.map(level => level.effort) ?? [];
+  expect(efforts.at(-1)).toBe("persistent");
+  expect(Object.keys(entry.model_messages as object).sort()).toEqual(["persistent_instructions", "persistent_turn_budget"]);
+  expect(mapReasoningEffort(provider, "grok-4.7", "persistent")).toBe("xhigh");
+  expect(mapReasoningEffort(provider, "grok-4.7", "disabled")).toBe("xhigh");
+  const opted = {
+    ...provider,
+    modelReasoningEfforts: { "grok-4.7": ["low", "medium", "high", "xhigh", "persistent"] },
+  };
+  expect(mapReasoningEffort(opted, "grok-4.7", "persistent")).toBe("disabled");
 });
 
 test("macOS bundle candidates include system and user Codex apps in order", () => {

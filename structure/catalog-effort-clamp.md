@@ -136,9 +136,12 @@ budgetless, and customized ladders are not repaired.
 runtime upgrade or lagging 0.177.1 bundle, repeated projection, and exclusion of routed and
 customized rows.
 
-Routed rows advertise Persistent only when the provider's per-model ladder explicitly opts in
-and the matching native pin supplies valid Persistent metadata. Only the two Persistent message
-fields are copied, and the runtime compatibility clamp removes the level on older clients.
+Routed rows with a ranked effort borrow Persistent from the shipped native pin, so the desktop
+can open a persistent thread. Goal tools are a desktop feature of that thread, not a provider
+tool. Exact ladders, ChatGPT-forward aliases, pinned native custom rows, and combos do not
+borrow it. Only the two Persistent message fields are copied. The provider wire stays a ranked
+effort unless that model's own ladder opts into Codex's disabled spelling. The runtime
+compatibility clamp removes the level on older clients.
 
 ## Claude Code Persistent turns
 
